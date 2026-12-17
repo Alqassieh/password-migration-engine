@@ -3,3 +3,4 @@
 pub mod auth;
 pub mod kdf;
 pub mod policy;
+pub mod sim;
