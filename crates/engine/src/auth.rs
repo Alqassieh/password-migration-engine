@@ -1,6 +1,6 @@
 use crate::kdf::{backoff, ct_eq, md5_hex, preview};
 use crate::policy::{DormantStrategy, LoginOutcome, Policy, Scope, State};
-use crate::store::{MemoryStore, Store, StoreError, UserRecord};
+use crate::store::{AuditEvent, AuditKind, MemoryStore, Store, StoreError, UserRecord};
 use std::collections::BTreeMap;
 
 struct IpRecord {
@@ -37,8 +37,13 @@ impl<S: Store> Engine<S> {
     }
 
     /// Loads an existing legacy MD5 hash into the database in the unmigrated `Md5` state.
+    ///
+    /// Writes an `AccountImported` audit event in the same store call. This method has no `now`, so the event's
+    /// timestamp is `last_login` as given; the event id, not its timestamp, gives the true order of imports.
+    /// The event records the account's previous state (None for a new account), so a re-import is visible.
     pub fn import_md5_hash(&mut self, name: &str, existing_md5_hash: &str, last_login: u64) -> Result<(), StoreError> {
-        self.store.put_user(
+        let before = self.store.get_user(name)?.map(|u| u.state);
+        self.store.put_user_audited(
             name,
             UserRecord {
                 hash: existing_md5_hash.to_lowercase(),
@@ -47,6 +52,7 @@ impl<S: Store> Engine<S> {
                 next_allowed: 0,
                 last_login,
             },
+            AuditEvent::new(last_login, name, None, AuditKind::AccountImported, before),
         )
     }
 
@@ -104,7 +110,12 @@ impl<S: Store> Engine<S> {
     ///
     /// A store failure is returned as `Err`, never as a login outcome. It fails closed: nothing is counted
     /// against the account or the IP, and no success or migration is reported.
+    ///
+    /// Every answer writes one audit event, together with the record change if there is one. The audit policy
+    /// is strict: if the event cannot be stored, the login returns `Err` and nothing changes or is counted.
     pub fn login(&mut self, name: &str, password: &str, ip: &str, now: u64) -> Result<LoginOutcome, StoreError> {
+        let event = |kind: AuditKind, state: Option<State>| AuditEvent::new(now, name, Some(ip), kind, state);
+
         // 1) Check per-IP rate limit
         if let Some(rec) = self.ips.get_mut(ip) {
             if now.saturating_sub(rec.last_failure) > self.policy.ip_window_secs {
@@ -112,12 +123,15 @@ impl<S: Store> Engine<S> {
                 rec.next_allowed = 0;
             }
             if now < rec.next_allowed {
-                return Ok(LoginOutcome::Throttled { scope: Scope::Ip, retry_at: rec.next_allowed });
+                let retry_at = rec.next_allowed;
+                self.store.append_audit(event(AuditKind::LoginBlockedIpThrottle, None))?;
+                return Ok(LoginOutcome::Throttled { scope: Scope::Ip, retry_at });
             }
         }
 
-        // Reject unknown usernames while still counting against the IP
+        // Reject unknown usernames while still counting against the IP (only once the event is stored)
         let Some(mut user) = self.store.get_user(name)? else {
+            self.store.append_audit(event(AuditKind::LoginUnknownUser, None))?;
             let retry_at = self.record_ip_failure(ip, now).max(now);
             return Ok(LoginOutcome::InvalidCredentials { retry_at });
         };
@@ -129,6 +143,7 @@ impl<S: Store> Engine<S> {
 
         // 2) Check per-account escalating delay
         if now < user.next_allowed {
+            self.store.append_audit(event(AuditKind::LoginBlockedAccountThrottle, Some(user.state)))?;
             return Ok(LoginOutcome::Throttled { scope: Scope::Account, retry_at: user.next_allowed });
         }
 
@@ -136,9 +151,11 @@ impl<S: Store> Engine<S> {
         if strategy == DormantStrategy::Expire && user.state == State::Md5 && now >= deadline {
             user.hash.clear();
             user.state = State::Expired;
-            self.store.put_user(name, user.clone())?;
+            self.store.put_user_audited(name, user, event(AuditKind::LoginBlockedExpired, Some(State::Md5)))?;
+            return Ok(LoginOutcome::PasswordResetRequired);
         }
         if user.state == State::Expired {
+            self.store.append_audit(event(AuditKind::LoginBlockedExpired, Some(State::Expired)))?;
             return Ok(LoginOutcome::PasswordResetRequired);
         }
 
@@ -155,7 +172,8 @@ impl<S: Store> Engine<S> {
             user.failures += 1;
             let acct_next = now + backoff(user.failures, cap);
             user.next_allowed = acct_next;
-            self.store.put_user(name, user)?;
+            let state = user.state;
+            self.store.put_user_audited(name, user, event(AuditKind::LoginBadPassword, Some(state)))?;
             let ip_next = self.record_ip_failure(ip, now);
             return Ok(LoginOutcome::InvalidCredentials { retry_at: acct_next.max(ip_next) });
         }
@@ -170,54 +188,63 @@ impl<S: Store> Engine<S> {
             user.hash = kdf.hash(password);
             user.state = State::Migrated;
         }
-        self.store.put_user(name, user)?;
+        let kind = if migrated_now { AuditKind::LoginMigrated } else { AuditKind::LoginSucceeded };
+        self.store.put_user_audited(name, user, event(kind, Some(from)))?;
         Ok(LoginOutcome::Success { migrated_now, from })
     }
 
     /// Resets an expired or forgotten password directly into a fresh Argon2id hash.
+    /// Writes a `PasswordReset` audit event (no IP) with the record; an unknown name writes nothing.
     pub fn reset_password(&mut self, name: &str, new_password: &str, now: u64) -> Result<bool, StoreError> {
         let kdf = self.policy.kdf;
         match self.store.get_user(name)? {
             None => Ok(false),
             Some(mut u) => {
+                let before = u.state;
                 u.hash = kdf.hash(new_password);
                 u.state = State::Migrated;
                 u.failures = 0;
                 u.next_allowed = 0;
                 u.last_login = now;
-                self.store.put_user(name, u)?;
+                self.store.put_user_audited(name, u, AuditEvent::new(now, name, None, AuditKind::PasswordReset, Some(before)))?;
                 Ok(true)
             }
         }
     }
 
     /// Option A batch job: purges all remaining unmigrated MD5 hashes after the deadline.
-    /// All changes are written in one batch, so a store failure leaves every account as it was.
+    /// All changes and their `DormantExpired` audit events are written in one batch, so a store failure leaves
+    /// every account as it was and writes no event.
     pub fn expire_dormant(&mut self, now: u64) -> Result<usize, StoreError> {
         if now < self.policy.migration_deadline {
             return Ok(0);
         }
         let mut batch = Vec::new();
+        let mut events = Vec::new();
         for name in self.store.names_in_state(State::Md5)? {
             if let Some(mut u) = self.store.get_user(&name)? {
+                events.push(AuditEvent::new(now, &name, None, AuditKind::DormantExpired, Some(u.state)));
                 u.hash.clear();
                 u.state = State::Expired;
                 batch.push((name, u));
             }
         }
         let n = batch.len();
-        self.store.put_users(batch)?;
+        self.store.put_users_audited(batch, events)?;
         Ok(n)
     }
 
     /// Option B batch job: wraps inactive MD5 hashes as Argon2id(MD5(password)) at rest.
-    /// All changes are written in one batch, so a store failure leaves every account as it was.
+    /// All changes and their `DormantWrapped` audit events are written in one batch, so a store failure leaves
+    /// every account as it was and writes no event.
     pub fn wrap_dormant_users(&mut self, now: u64, dormant_after_secs: u64) -> Result<usize, StoreError> {
         let kdf = self.policy.kdf;
         let mut batch = Vec::new();
+        let mut events = Vec::new();
         for name in self.store.names_in_state(State::Md5)? {
             let Some(mut u) = self.store.get_user(&name)? else { continue };
             if now.saturating_sub(u.last_login) >= dormant_after_secs {
+                events.push(AuditEvent::new(now, &name, None, AuditKind::DormantWrapped, Some(u.state)));
                 let wrapped = kdf.hash(&u.hash);
                 u.hash = wrapped;
                 u.state = State::WrappedMd5;
@@ -225,7 +252,7 @@ impl<S: Store> Engine<S> {
             }
         }
         let n = batch.len();
-        self.store.put_users(batch)?;
+        self.store.put_users_audited(batch, events)?;
         Ok(n)
     }
 
@@ -563,12 +590,17 @@ mod tests {
     use std::cell::Cell;
 
     /// Wraps a MemoryStore. Reads, single writes and batch writes can each be made to fail on their own.
+    /// `fail_writes` fails every single write (record or audit), like a store that cannot write at all;
+    /// `fail_audit` fails only the audit part of the audited methods. Plain `put_user`/`put_users` calls are
+    /// counted, to prove the engine never writes without an audit event.
     #[derive(Default)]
     struct FailingStore {
         inner: MemoryStore,
         fail_reads: Cell<bool>,
         fail_writes: Cell<bool>,
         fail_batch: Cell<bool>,
+        fail_audit: Cell<bool>,
+        unaudited_writes: Cell<usize>,
     }
 
     fn fail_if(flag: &Cell<bool>) -> Result<(), StoreError> {
@@ -585,10 +617,12 @@ mod tests {
             self.inner.get_user(name)
         }
         fn put_user(&self, name: &str, user: UserRecord) -> Result<(), StoreError> {
+            self.unaudited_writes.set(self.unaudited_writes.get() + 1);
             fail_if(&self.fail_writes)?;
             self.inner.put_user(name, user)
         }
         fn put_users(&self, batch: Vec<(String, UserRecord)>) -> Result<(), StoreError> {
+            self.unaudited_writes.set(self.unaudited_writes.get() + 1);
             fail_if(&self.fail_batch)?;
             self.inner.put_users(batch)
         }
@@ -603,6 +637,29 @@ mod tests {
         fn names_in_state(&self, state: State) -> Result<Vec<String>, StoreError> {
             fail_if(&self.fail_reads)?;
             self.inner.names_in_state(state)
+        }
+        fn put_user_audited(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<(), StoreError> {
+            fail_if(&self.fail_writes)?;
+            fail_if(&self.fail_audit)?;
+            self.inner.put_user_audited(name, user, event)
+        }
+        fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError> {
+            fail_if(&self.fail_writes)?;
+            fail_if(&self.fail_audit)?;
+            self.inner.append_audit(event)
+        }
+        fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
+            fail_if(&self.fail_batch)?;
+            fail_if(&self.fail_audit)?;
+            self.inner.put_users_audited(batch, events)
+        }
+        fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+            fail_if(&self.fail_reads)?;
+            self.inner.recent_audit(limit)
+        }
+        fn audit_count(&self) -> Result<usize, StoreError> {
+            fail_if(&self.fail_reads)?;
+            self.inner.audit_count()
         }
     }
 
@@ -644,26 +701,26 @@ mod tests {
     }
 
     #[test]
-    fn unknown_user_is_unaffected_by_failing_writes() {
+    fn unknown_user_with_failing_writes_is_a_store_error_and_counts_nothing() {
         let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
         e.store.fail_writes.set(true);
         e.store.fail_batch.set(true);
         let before = snapshot(&e, "alice");
-        assert_eq!(e.login("ghost", "wrong", IP, 100), Ok(LoginOutcome::InvalidCredentials { retry_at: 100 }));
+        assert_eq!(e.login("ghost", "wrong", IP, 100), Err(StoreError::Unavailable));
         let after = snapshot(&e, "alice");
-        // Unchanged behavior: no account is touched, and the unknown name counts once against the IP.
+        // The event cannot be stored, so nothing is counted: no account is touched and the IP is not charged.
         assert_eq!(after.account, before.account);
         assert_eq!(before.ip, None);
-        assert_eq!(after.ip, Some((1, 100, 0)));
+        assert_eq!(after.ip, None);
     }
 
     #[test]
-    fn throttled_account_is_unaffected_by_failing_writes() {
+    fn throttled_account_with_failing_writes_is_a_store_error_and_changes_nothing() {
         let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
         assert_eq!(e.login("alice", "wrong", IP, 100), Ok(LoginOutcome::InvalidCredentials { retry_at: 102 }));
         let before = snapshot(&e, "alice");
         e.store.fail_writes.set(true);
-        assert_eq!(e.login("alice", PW, IP, 101), Ok(LoginOutcome::Throttled { scope: Scope::Account, retry_at: 102 }));
+        assert_eq!(e.login("alice", PW, IP, 101), Err(StoreError::Unavailable));
         assert_eq!(snapshot(&e, "alice"), before);
     }
 
@@ -718,5 +775,419 @@ mod tests {
         // Once the store works again, the same batch goes through.
         e.store.fail_batch.set(false);
         assert_eq!(e.expire_dormant(DEADLINE), Ok(2));
+    }
+
+    // ---------- audit log ----------
+    use crate::store::{AuditRecord, AUDIT_IP_MAX_BYTES, AUDIT_USERNAME_MAX_BYTES};
+
+    fn ev(ts: u64, name: &str, ip: Option<&str>, kind: AuditKind, state: Option<State>) -> AuditEvent {
+        AuditEvent::new(ts, name, ip, kind, state)
+    }
+
+    /// Every stored event, oldest first.
+    fn events<S: Store>(e: &Engine<S>) -> Vec<AuditEvent> {
+        e.store.recent_audit(usize::MAX).unwrap().into_iter().map(|r| r.event).collect()
+    }
+
+    /// The events stored after the first `skip` ones.
+    fn events_after<S: Store>(e: &Engine<S>, skip: usize) -> Vec<AuditEvent> {
+        events(e).split_off(skip)
+    }
+
+    #[test]
+    fn audit_success_and_migration_events() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.wrap_dormant_users(1_000, 500).unwrap();
+        e.import_md5_hash("carol", &md5_hex(PW), 1_000).unwrap();
+        let skip = e.store.audit_count().unwrap();
+        e.login("alice", PW, IP, 1_001).unwrap();
+        e.login("alice", PW, IP, 1_002).unwrap();
+        e.login("carol", PW, IP, 1_003).unwrap();
+        assert_eq!(
+            events_after(&e, skip),
+            [
+                ev(1_001, "alice", Some(IP), AuditKind::LoginMigrated, Some(State::WrappedMd5)),
+                ev(1_002, "alice", Some(IP), AuditKind::LoginSucceeded, Some(State::Migrated)),
+                ev(1_003, "carol", Some(IP), AuditKind::LoginMigrated, Some(State::Md5)),
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_bad_password_event() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.login("alice", "wrong", IP, 100).unwrap();
+        e.login("alice", PW, IP, 102).unwrap();
+        e.login("alice", "wrong", IP, 200).unwrap();
+        let all = events(&e);
+        assert_eq!(all[1], ev(100, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Md5)));
+        assert_eq!(all[3], ev(200, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Migrated)));
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn audit_unknown_user_event() {
+        let mut e = engine_with(DormantStrategy::Wrap, &[]);
+        e.login("ghost", "wrong", IP, 100).unwrap();
+        assert_eq!(events(&e), [ev(100, "ghost", Some(IP), AuditKind::LoginUnknownUser, None)]);
+    }
+
+    #[test]
+    fn audit_account_throttle_event() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.login("alice", "wrong", IP, 100).unwrap();
+        e.login("alice", PW, IP, 101).unwrap();
+        assert_eq!(
+            events_after(&e, 1),
+            [
+                ev(100, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Md5)),
+                ev(101, "alice", Some(IP), AuditKind::LoginBlockedAccountThrottle, Some(State::Md5)),
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_ip_throttle_event_does_not_look_up_the_account() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        for i in 0..6 {
+            e.login(&format!("ghost{i}"), "wrong", IP, 100).unwrap();
+        }
+        assert!(matches!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::Throttled { scope: Scope::Ip, .. }));
+        let all = events(&e);
+        assert_eq!(all.len(), 1 + 6 + 1);
+        assert_eq!(all[6], ev(100, "ghost5", Some(IP), AuditKind::LoginUnknownUser, None));
+        assert_eq!(all[7], ev(100, "alice", Some(IP), AuditKind::LoginBlockedIpThrottle, None));
+    }
+
+    #[test]
+    fn audit_lazy_expiry_and_already_expired_events() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice"]);
+        e.login("alice", PW, IP, DEADLINE).unwrap();
+        e.login("alice", "wrong", IP, DEADLINE + 1).unwrap();
+        assert_eq!(
+            events_after(&e, 1),
+            [
+                ev(DEADLINE, "alice", Some(IP), AuditKind::LoginBlockedExpired, Some(State::Md5)),
+                ev(DEADLINE + 1, "alice", Some(IP), AuditKind::LoginBlockedExpired, Some(State::Expired)),
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_reset_password_event() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice"]);
+        e.login("alice", PW, IP, DEADLINE).unwrap();
+        assert!(e.reset_password("alice", "new-pw", DEADLINE + 2).unwrap());
+        let n = e.store.audit_count().unwrap();
+        assert_eq!(events(&e)[n - 1], ev(DEADLINE + 2, "alice", None, AuditKind::PasswordReset, Some(State::Expired)));
+        // An unknown name changes nothing and writes no event.
+        assert!(!e.reset_password("ghost", "new-pw", DEADLINE + 3).unwrap());
+        assert_eq!(e.store.audit_count().unwrap(), n);
+    }
+
+    /// The re-import downgrade (a known weakness, not fixed here) is visible: the event keeps the prior state.
+    #[test]
+    fn audit_import_events_record_the_previous_state() {
+        let mut e = engine_with(DormantStrategy::Wrap, &[]);
+        e.import_md5_hash("alice", &md5_hex(PW), 7).unwrap();
+        e.login("alice", PW, IP, 100).unwrap();
+        e.import_md5_hash("alice", &md5_hex("other"), 200).unwrap();
+        assert_eq!(
+            events(&e),
+            [
+                ev(7, "alice", None, AuditKind::AccountImported, None),
+                ev(100, "alice", Some(IP), AuditKind::LoginMigrated, Some(State::Md5)),
+                ev(200, "alice", None, AuditKind::AccountImported, Some(State::Migrated)),
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_expire_dormant_events() {
+        let mut e = engine_with(DormantStrategy::Expire, &["carol", "alice", "bob"]);
+        e.login("alice", PW, IP, 100).unwrap();
+        let skip = e.store.audit_count().unwrap();
+        assert_eq!(e.expire_dormant(DEADLINE - 1).unwrap(), 0);
+        assert_eq!(e.store.audit_count().unwrap(), skip);
+        assert_eq!(e.expire_dormant(DEADLINE).unwrap(), 2);
+        assert_eq!(
+            events_after(&e, skip),
+            [
+                ev(DEADLINE, "bob", None, AuditKind::DormantExpired, Some(State::Md5)),
+                ev(DEADLINE, "carol", None, AuditKind::DormantExpired, Some(State::Md5)),
+            ]
+        );
+        // A batch with nothing to do writes no event.
+        assert_eq!(e.expire_dormant(DEADLINE).unwrap(), 0);
+        assert_eq!(e.store.audit_count().unwrap(), skip + 2);
+    }
+
+    #[test]
+    fn audit_wrap_dormant_events() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["dormant2", "dormant1"]);
+        e.import_md5_hash("recent", &md5_hex(PW), 501).unwrap();
+        let skip = e.store.audit_count().unwrap();
+        assert_eq!(e.wrap_dormant_users(1_000, 500).unwrap(), 2);
+        assert_eq!(
+            events_after(&e, skip),
+            [
+                ev(1_000, "dormant1", None, AuditKind::DormantWrapped, Some(State::Md5)),
+                ev(1_000, "dormant2", None, AuditKind::DormantWrapped, Some(State::Md5)),
+            ]
+        );
+        assert_eq!(e.wrap_dormant_users(1_000, 500).unwrap(), 0);
+        assert_eq!(e.store.audit_count().unwrap(), skip + 2);
+    }
+
+    #[test]
+    fn audit_inspect_user_writes_only_its_login_events() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.inspect_user("alice", "wrong", IP, 100).unwrap();
+        assert_eq!(events_after(&e, 1), [ev(100, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Md5))]);
+        // An unknown name returns before logging in, so it writes nothing.
+        e.inspect_user("ghost", "wrong", IP, 200).unwrap();
+        assert_eq!(e.store.audit_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn audit_events_are_in_order() {
+        let ip9 = "10.0.0.9";
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice", "bob"]);
+        e.login("alice", "wrong", IP, 100).unwrap();
+        e.login("alice", PW, IP, 101).unwrap();
+        e.login("alice", PW, IP, 102).unwrap();
+        e.login("ghost", "x", ip9, 103).unwrap();
+        e.wrap_dormant_users(1_000, 500).unwrap();
+        e.login("bob", PW, IP, 1_001).unwrap();
+        e.reset_password("alice", "new-pw", 1_002).unwrap();
+        e.login("alice", "new-pw", IP, 1_003).unwrap();
+        let expected = [
+            ev(0, "alice", None, AuditKind::AccountImported, None),
+            ev(0, "bob", None, AuditKind::AccountImported, None),
+            ev(100, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Md5)),
+            ev(101, "alice", Some(IP), AuditKind::LoginBlockedAccountThrottle, Some(State::Md5)),
+            ev(102, "alice", Some(IP), AuditKind::LoginMigrated, Some(State::Md5)),
+            ev(103, "ghost", Some(ip9), AuditKind::LoginUnknownUser, None),
+            ev(1_000, "bob", None, AuditKind::DormantWrapped, Some(State::Md5)),
+            ev(1_001, "bob", Some(IP), AuditKind::LoginMigrated, Some(State::WrappedMd5)),
+            ev(1_002, "alice", None, AuditKind::PasswordReset, Some(State::Migrated)),
+            ev(1_003, "alice", Some(IP), AuditKind::LoginSucceeded, Some(State::Migrated)),
+        ];
+        let expected: Vec<AuditRecord> =
+            expected.into_iter().enumerate().map(|(i, event)| AuditRecord { id: i as u64 + 1, event }).collect();
+        assert_eq!(e.store.recent_audit(usize::MAX).unwrap(), expected);
+        assert_eq!(e.store.recent_audit(3).unwrap(), expected[7..]);
+        assert!(e.store.recent_audit(0).unwrap().is_empty());
+        assert_eq!(e.store.audit_count().unwrap(), 10);
+    }
+
+    #[test]
+    fn audit_never_contains_passwords_or_hashes() {
+        const CANARY: &str = "Canary-Pw-7f3a9c!";
+        const WRONG: &str = "Canary-Wrong-91b2e4";
+        const RESET: &str = "Canary-Reset-5d8e1f";
+        const IP2: &str = "10.0.0.2";
+        let names = ["alice", "bob", "carol", "dave", "erin", "frank"];
+        let mut e = Engine::new(Policy::new(SIM_FAST, DormantStrategy::Expire, DEADLINE));
+        let mut hashes = vec![md5_hex(CANARY)];
+        let collect = |e: &Engine, hashes: &mut Vec<String>| {
+            for n in names {
+                if let Some(h) = e.hash_of(n).unwrap().filter(|h| !h.is_empty()) {
+                    hashes.push(h);
+                }
+            }
+        };
+        for n in &names[..4] {
+            e.import_md5_hash(n, &md5_hex(CANARY), 0).unwrap();
+        }
+        e.login("alice", WRONG, IP, 100).unwrap(); // bad password
+        e.login("alice", CANARY, IP, 101).unwrap(); // account throttle
+        e.login("alice", CANARY, IP, 102).unwrap(); // migrated from md5
+        e.login("alice", CANARY, IP, 103).unwrap(); // succeeded
+        e.login("ghost", CANARY, IP, 104).unwrap(); // unknown user
+        collect(&e, &mut hashes);
+        e.wrap_dormant_users(200, 0).unwrap(); // bob, carol, dave wrapped
+        collect(&e, &mut hashes);
+        e.login("bob", CANARY, IP, 201).unwrap(); // migrated from wrapped
+        e.reset_password("carol", RESET, 202).unwrap();
+        e.login("carol", RESET, IP, 203).unwrap();
+        collect(&e, &mut hashes);
+        for i in 0..6 {
+            e.login(&format!("ghost{i}"), WRONG, IP2, 300).unwrap();
+        }
+        e.login("dave", CANARY, IP2, 300).unwrap(); // IP throttle
+        e.import_md5_hash("erin", &md5_hex(CANARY), 0).unwrap();
+        e.import_md5_hash("frank", &md5_hex(CANARY), 0).unwrap();
+        e.login("frank", CANARY, IP, DEADLINE).unwrap(); // lazy expiry
+        e.login("frank", CANARY, IP, DEADLINE + 1).unwrap(); // already expired
+        e.expire_dormant(DEADLINE).unwrap(); // erin
+        collect(&e, &mut hashes);
+
+        let mut forbidden: Vec<String> = [CANARY, WRONG, RESET].iter().flat_map(|p| [p.to_string(), md5_hex(p)]).collect();
+        forbidden.extend(hashes);
+        forbidden.push("$argon2".to_string());
+        let all = events(&e);
+        for event in &all {
+            let fields = [
+                event.username().to_string(),
+                event.ip().unwrap_or("").to_string(),
+                event.kind().as_text().to_string(),
+                event.state_at_time().map(|s| s.label()).unwrap_or("").to_string(),
+                event.ts().to_string(),
+                format!("{event:?}"),
+            ];
+            for field in &fields {
+                for f in &forbidden {
+                    assert!(!field.contains(f.as_str()), "event field {field:?} contains a secret");
+                }
+            }
+        }
+        // The scenario reaches every kind, so every kind was checked.
+        for kind in AuditKind::ALL {
+            assert!(all.iter().any(|ev| ev.kind() == kind), "{kind:?} not reached");
+        }
+    }
+
+    #[test]
+    fn audit_caps_username_and_ip() {
+        let mut e = engine_with(DormantStrategy::Wrap, &[]);
+        let long_name = "n".repeat(100_000);
+        let long_ip = "9".repeat(100_000);
+        assert!(matches!(e.login(&long_name, PW, &long_ip, 100).unwrap(), LoginOutcome::InvalidCredentials { .. }));
+        let stored = &events(&e)[0];
+        assert_eq!(stored.username(), "n".repeat(AUDIT_USERNAME_MAX_BYTES));
+        assert_eq!(stored.ip(), Some("9".repeat(AUDIT_IP_MAX_BYTES).as_str()));
+        assert_eq!((AUDIT_USERNAME_MAX_BYTES, AUDIT_IP_MAX_BYTES), (128, 64));
+
+        // Cut on a character boundary: a 2-byte or 4-byte character that would cross the cap is dropped whole.
+        let two_byte = "a".repeat(127) + "\u{e9}";
+        let four_byte = "d".repeat(126) + "\u{1f642}";
+        let ip = "b".repeat(63) + "\u{e9}";
+        let capped = ev(0, &two_byte, Some(&ip), AuditKind::LoginUnknownUser, None);
+        assert_eq!(capped.username(), "a".repeat(127));
+        assert_eq!(capped.ip(), Some("b".repeat(63).as_str()));
+        assert_eq!(ev(0, &four_byte, None, AuditKind::LoginUnknownUser, None).username(), "d".repeat(126));
+        // Exactly at the cap is kept whole, and short or empty values are untouched.
+        let exact = "c".repeat(126) + "\u{e9}";
+        assert_eq!(ev(0, &exact, None, AuditKind::LoginUnknownUser, None).username(), exact);
+        assert_eq!(ev(0, "", Some(""), AuditKind::LoginUnknownUser, None).username(), "");
+    }
+
+    #[test]
+    fn engine_never_uses_unaudited_writes() {
+        let mut e = failing_engine(DormantStrategy::Expire, &["a", "b", "c", "d", "e"]);
+        e.login("a", "wrong", IP, 100).unwrap();
+        e.login("a", PW, IP, 101).unwrap();
+        e.login("a", PW, IP, 102).unwrap();
+        e.login("a", PW, IP, 103).unwrap();
+        e.login("ghost", "wrong", IP, 104).unwrap();
+        e.reset_password("b", "new-pw", 105).unwrap();
+        e.wrap_dormant_users(200, 0).unwrap();
+        e.login("c", PW, IP, 201).unwrap();
+        for i in 0..6 {
+            e.login(&format!("ghost{i}"), "wrong", "10.0.0.2", 300).unwrap();
+        }
+        e.login("d", PW, "10.0.0.2", 300).unwrap();
+        e.import_md5_hash("f", &md5_hex(PW), 0).unwrap();
+        e.import_md5_hash("g", &md5_hex(PW), 0).unwrap();
+        e.login("f", PW, IP, DEADLINE).unwrap();
+        e.login("f", PW, IP, DEADLINE + 1).unwrap();
+        e.inspect_user("d", PW, IP, DEADLINE + 2).unwrap();
+        assert_eq!(e.expire_dormant(DEADLINE + 3).unwrap(), 1);
+        assert_eq!(e.store.unaudited_writes.get(), 0);
+        assert!(e.store.audit_count().unwrap() > 20);
+    }
+
+    /// Runs `act` with only the audit part of the store failing. Checks that it returns a store error and
+    /// changes no listed account, no IP counter and no audit row; then that it succeeds once the store works.
+    fn assert_audit_failure_changes_nothing<T: std::fmt::Debug>(
+        e: &mut Engine<FailingStore>,
+        names: &[&str],
+        act: impl Fn(&mut Engine<FailingStore>) -> Result<T, StoreError>,
+    ) {
+        let before: Vec<Snapshot> = names.iter().map(|n| snapshot(e, n)).collect();
+        let events_before = e.store.inner.audit_count().unwrap();
+        e.store.fail_audit.set(true);
+        let result = act(e);
+        e.store.fail_audit.set(false);
+        assert!(matches!(result, Err(StoreError::Unavailable)), "expected a store error, got {result:?}");
+        let after: Vec<Snapshot> = names.iter().map(|n| snapshot(e, n)).collect();
+        assert_eq!(after, before);
+        assert_eq!(e.store.inner.audit_count().unwrap(), events_before);
+        // The same call goes through once the audit can be written, so the failure above came from the audit.
+        let retried = act(e);
+        assert!(retried.is_ok(), "{retried:?}");
+        assert_eq!(e.store.inner.audit_count().unwrap(), events_before + 1);
+    }
+
+    #[test]
+    fn strict_audit_failure_on_ip_throttle_changes_nothing() {
+        let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        for i in 0..6 {
+            e.login(&format!("ghost{i}"), "wrong", IP, 100).unwrap();
+        }
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.login("alice", PW, IP, 101));
+        assert_eq!(snapshot(&e, "alice").ip, Some((6, 100, 102)));
+    }
+
+    #[test]
+    fn strict_audit_failure_on_unknown_user_changes_nothing() {
+        let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        let mut e2 = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        e2.store.fail_audit.set(true);
+        assert_eq!(e2.login("ghost", "wrong", IP, 100), Err(StoreError::Unavailable));
+        assert_eq!(snapshot(&e2, "alice").ip, None);
+        assert_audit_failure_changes_nothing(&mut e, &["alice", "ghost"], |e| e.login("ghost", "wrong", IP, 100));
+    }
+
+    #[test]
+    fn strict_audit_failure_on_account_throttle_changes_nothing() {
+        let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        e.login("alice", "wrong", IP, 100).unwrap();
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.login("alice", PW, IP, 101));
+    }
+
+    #[test]
+    fn strict_audit_failure_on_expired_paths_changes_nothing() {
+        // Lazy expiry at the deadline: the account stays MD5 with its hash.
+        let mut e = failing_engine(DormantStrategy::Expire, &["alice"]);
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.login("alice", PW, IP, DEADLINE));
+        // Already expired.
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.login("alice", PW, IP, DEADLINE + 1));
+    }
+
+    #[test]
+    fn strict_audit_failure_on_password_checks_changes_nothing() {
+        let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        // Wrong password: neither the account nor the IP is charged.
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.login("alice", "wrong", IP, 100));
+        // Right password, migrating (after the backoff from the retry above): no new hash, no success.
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.login("alice", PW, IP, 200));
+        // Right password, already migrated.
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.login("alice", PW, IP, 300));
+    }
+
+    #[test]
+    fn strict_audit_failure_on_reset_and_import_changes_nothing() {
+        let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.reset_password("alice", "new-pw", 100));
+        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.import_md5_hash("alice", &md5_hex("x"), 200));
+        assert_audit_failure_changes_nothing(&mut e, &["new"], |e| e.import_md5_hash("new", &md5_hex("x"), 300));
+    }
+
+    #[test]
+    fn strict_audit_failure_on_batch_jobs_changes_nothing() {
+        let names = ["a1", "a2"];
+        let mut e = failing_engine(DormantStrategy::Expire, &names[..1]);
+        assert_audit_failure_changes_nothing(&mut e, &names[..1], |e| e.expire_dormant(DEADLINE));
+        let mut e = failing_engine(DormantStrategy::Wrap, &names[..1]);
+        assert_audit_failure_changes_nothing(&mut e, &names[..1], |e| e.wrap_dormant_users(1_000, 500));
+        // With two accounts, neither record nor either event is written.
+        let mut e = failing_engine(DormantStrategy::Expire, &names);
+        let before: Vec<Snapshot> = names.iter().map(|n| snapshot(&e, n)).collect();
+        e.store.fail_audit.set(true);
+        assert_eq!(e.expire_dormant(DEADLINE), Err(StoreError::Unavailable));
+        assert_eq!(names.iter().map(|n| snapshot(&e, n)).collect::<Vec<_>>(), before);
+        assert_eq!(e.store.inner.audit_count().unwrap(), 2);
     }
 }

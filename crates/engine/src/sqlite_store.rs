@@ -1,17 +1,20 @@
-//! SQLite-backed implementation of `Store`.
+//! SQLite-backed implementation of `Store`, with an append-only audit table.
 //!
 //! Every query is parameterized; the only SQL built from constants is the schema and the PRAGMAs.
 //! Errors are mapped to `StoreError` without keeping any SQL text, username, hash or message.
 
 use crate::policy::State;
-use crate::store::{Store, StoreError, UserRecord};
+use crate::store::{AuditEvent, AuditKind, AuditRecord, Store, StoreError, UserRecord};
 use rusqlite::{ffi, params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The schema version this code creates and understands (stored in `PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// The first schema version (users table only), which this code upgrades to `SCHEMA_VERSION`.
+const SCHEMA_VERSION_1: i64 = 1;
 
 /// How long a connection waits for another connection's lock before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -28,6 +31,38 @@ CREATE TABLE users (
 CREATE INDEX users_by_state ON users (state);
 ";
 
+/// Version 2 adds the audit table. The triggers make it append-only for ordinary SQL; anyone with write
+/// access to the file can still drop them, so they guard against mistakes, not a hostile administrator.
+/// `audit_no_replace` exists because `INSERT OR REPLACE` on an existing id deletes the old row without
+/// firing DELETE triggers.
+const CREATE_AUDIT: &str = "
+CREATE TABLE audit (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            INTEGER NOT NULL CHECK (ts >= 0),
+    username      TEXT    NOT NULL CHECK (length(CAST(username AS BLOB)) <= 128),
+    ip            TEXT             CHECK (ip IS NULL OR length(CAST(ip AS BLOB)) <= 64),
+    kind          TEXT    NOT NULL CHECK (kind IN ('login_succeeded', 'login_migrated', 'login_bad_password',
+                      'login_unknown_user', 'login_blocked_account_throttle', 'login_blocked_ip_throttle',
+                      'login_blocked_expired', 'password_reset', 'dormant_expired', 'dormant_wrapped',
+                      'account_imported')),
+    state_at_time TEXT             CHECK (state_at_time IS NULL OR state_at_time IN ('md5', 'wrapped', 'migrated', 'expired'))
+) STRICT;
+CREATE INDEX audit_by_ip_ts       ON audit (ip, ts);
+CREATE INDEX audit_by_username_ts ON audit (username, ts);
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER audit_no_replace BEFORE INSERT ON audit
+    WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM audit WHERE id = NEW.id)
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+";
+
+const INSERT_AUDIT: &str = "INSERT INTO audit (ts, username, ip, kind, state_at_time) VALUES (?1, ?2, ?3, ?4, ?5)";
+
+const SELECT_RECENT_AUDIT: &str = "SELECT id, ts, username, ip, kind, state_at_time FROM \
+     (SELECT id, ts, username, ip, kind, state_at_time FROM audit ORDER BY id DESC LIMIT ?1) ORDER BY id";
+
 const UPSERT: &str = "INSERT INTO users (name, hash, state, failures, next_allowed, last_login) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
      ON CONFLICT (name) DO UPDATE SET hash = excluded.hash, state = excluded.state, failures = excluded.failures, \
@@ -43,8 +78,8 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Creates or opens the database at `path`, a plain file path (URI names are not interpreted).
     ///
-    /// Applies the PRAGMAs, creates the schema in a new file, and refuses a file whose schema version is
-    /// unknown (`Corrupt`). An empty path or `:memory:` is refused (`Unavailable`) before any file is created.
+    /// Applies the PRAGMAs, creates the schema in a new file, upgrades a version 1 file to version 2, and refuses
+    /// a file whose schema version is unknown (`Corrupt`). An empty path or `:memory:` is refused (`Unavailable`) before any file is created.
     /// On Unix, a newly created file is readable and writable by its owner only.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -125,16 +160,68 @@ impl Store for SqliteStore {
         let names = rows.collect::<Result<Vec<String>, _>>().map_err(to_store_error)?;
         Ok(names)
     }
+
+    fn put_user_audited(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(to_store_error)?;
+        // On any error, `tx` is dropped without commit and rusqlite rolls back both writes.
+        upsert(&tx, name, &user)?;
+        insert_audit(&tx, &event)?;
+        tx.commit().map_err(to_store_error)
+    }
+
+    fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        insert_audit(&conn, &event)
+    }
+
+    fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(to_store_error)?;
+        // On any error, `tx` is dropped without commit and rusqlite rolls back every record and event.
+        for (name, user) in &batch {
+            upsert(&tx, name, user)?;
+        }
+        for event in &events {
+            insert_audit(&tx, event)?;
+        }
+        tx.commit().map_err(to_store_error)
+    }
+
+    fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        let conn = self.conn()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(SELECT_RECENT_AUDIT).map_err(to_store_error)?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            })
+            .map_err(to_store_error)?;
+        let raw = rows.collect::<Result<Vec<RawAudit>, _>>().map_err(to_store_error)?;
+        raw.into_iter().map(decode_audit).collect()
+    }
+
+    fn audit_count(&self) -> Result<usize, StoreError> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0)).map_err(to_store_error)?;
+        usize::try_from(n).map_err(|_| StoreError::Corrupt)
+    }
 }
 
-/// Creates the schema in a new database, or checks the version of an existing one.
-/// Runs inside an IMMEDIATE transaction, so two processes opening a new file at once cannot both create it.
+/// Creates the schema in a new database, upgrades a version 1 database, or checks the version of an existing one.
+/// Runs inside an IMMEDIATE transaction, so two processes opening a new file at once cannot both create it, and a
+/// failed upgrade rolls back completely (the file stays at version 1, its users untouched).
 fn ensure_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(to_store_error)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(to_store_error)?;
     match version {
         0 => {
             tx.execute_batch(CREATE_SCHEMA).map_err(to_store_error)?;
+            tx.execute_batch(CREATE_AUDIT).map_err(to_store_error)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(to_store_error)?;
+        }
+        SCHEMA_VERSION_1 => {
+            tx.execute_batch(CREATE_AUDIT).map_err(to_store_error)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(to_store_error)?;
         }
         SCHEMA_VERSION => {}
@@ -151,6 +238,40 @@ fn upsert(conn: &Connection, name: &str, user: &UserRecord) -> Result<(), StoreE
     stmt.execute(params![name, user.hash, state_to_text(user.state), user.failures, next_allowed, last_login])
         .map_err(to_store_error)?;
     Ok(())
+}
+
+/// Appends one audit row. Values that cannot be stored fail before any SQL runs.
+fn insert_audit(conn: &Connection, event: &AuditEvent) -> Result<(), StoreError> {
+    let ts = to_i64(event.ts())?;
+    let mut stmt = conn.prepare_cached(INSERT_AUDIT).map_err(to_store_error)?;
+    stmt.execute(params![
+        ts,
+        event.username(),
+        event.ip(),
+        event.kind().as_text(),
+        event.state_at_time().map(state_to_text)
+    ])
+    .map_err(to_store_error)?;
+    Ok(())
+}
+
+/// (id, ts, username, ip, kind, state_at_time) as stored.
+type RawAudit = (i64, i64, String, Option<String>, String, Option<String>);
+
+/// Rebuilds an event through `AuditEvent::new`, so the caps apply to read-back rows too.
+fn decode_audit((id, ts, username, ip, kind, state): RawAudit) -> Result<AuditRecord, StoreError> {
+    let kind = AuditKind::from_text(&kind).ok_or(StoreError::Corrupt)?;
+    let state = state.as_deref().map(state_from_text).transpose()?;
+    Ok(AuditRecord {
+        id: u64::try_from(id).map_err(|_| StoreError::Corrupt)?,
+        event: AuditEvent::new(
+            u64::try_from(ts).map_err(|_| StoreError::Corrupt)?,
+            &username,
+            ip.as_deref(),
+            kind,
+            state,
+        ),
+    })
 }
 
 /// (hash, state, failures, next_allowed, last_login) as stored.

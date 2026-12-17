@@ -36,6 +36,144 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The longest username an audit event keeps, in bytes.
+pub const AUDIT_USERNAME_MAX_BYTES: usize = 128;
+
+/// The longest IP address an audit event keeps, in bytes.
+pub const AUDIT_IP_MAX_BYTES: usize = 64;
+
+/// What an audit event records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditKind {
+    /// A correct password on an account that was already migrated.
+    LoginSucceeded,
+    /// A correct password that upgraded an MD5 or wrapped account to Argon2id.
+    LoginMigrated,
+    /// A wrong password on an existing account.
+    LoginBadPassword,
+    /// A login for a username that has no account.
+    LoginUnknownUser,
+    /// A login refused because the account is in backoff.
+    LoginBlockedAccountThrottle,
+    /// A login refused because the IP address is in backoff. The account is not looked up.
+    LoginBlockedIpThrottle,
+    /// A login refused because the account is expired. With `state_at_time = Md5`, this login expired it.
+    LoginBlockedExpired,
+    /// A password was reset directly to a new Argon2id hash.
+    PasswordReset,
+    /// The expire batch job purged an MD5 hash.
+    DormantExpired,
+    /// The wrap batch job wrapped an MD5 hash as Argon2id(MD5).
+    DormantWrapped,
+    /// A legacy MD5 hash was imported (or replaced an existing account).
+    AccountImported,
+}
+
+impl AuditKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [AuditKind; 11] = [
+        AuditKind::LoginSucceeded,
+        AuditKind::LoginMigrated,
+        AuditKind::LoginBadPassword,
+        AuditKind::LoginUnknownUser,
+        AuditKind::LoginBlockedAccountThrottle,
+        AuditKind::LoginBlockedIpThrottle,
+        AuditKind::LoginBlockedExpired,
+        AuditKind::PasswordReset,
+        AuditKind::DormantExpired,
+        AuditKind::DormantWrapped,
+        AuditKind::AccountImported,
+    ];
+
+    /// The stored spelling of each kind. An explicit mapping, so renaming a variant can never change stored data.
+    pub fn as_text(self) -> &'static str {
+        match self {
+            AuditKind::LoginSucceeded => "login_succeeded",
+            AuditKind::LoginMigrated => "login_migrated",
+            AuditKind::LoginBadPassword => "login_bad_password",
+            AuditKind::LoginUnknownUser => "login_unknown_user",
+            AuditKind::LoginBlockedAccountThrottle => "login_blocked_account_throttle",
+            AuditKind::LoginBlockedIpThrottle => "login_blocked_ip_throttle",
+            AuditKind::LoginBlockedExpired => "login_blocked_expired",
+            AuditKind::PasswordReset => "password_reset",
+            AuditKind::DormantExpired => "dormant_expired",
+            AuditKind::DormantWrapped => "dormant_wrapped",
+            AuditKind::AccountImported => "account_imported",
+        }
+    }
+
+    /// The kind with the given stored spelling, if there is one.
+    pub fn from_text(text: &str) -> Option<AuditKind> {
+        AuditKind::ALL.into_iter().find(|k| k.as_text() == text)
+    }
+}
+
+/// One audit log entry. It never holds a password, a password attempt or a hash.
+///
+/// The username and IP are attacker-controlled text, kept as data only. `AuditEvent::new` is the only way to
+/// build one, and it caps both, so no caller can skip the caps. Code that displays them must escape them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEvent {
+    ts: u64,
+    username: String,
+    ip: Option<String>,
+    kind: AuditKind,
+    state_at_time: Option<State>,
+}
+
+impl AuditEvent {
+    /// Builds an event, cutting the username to `AUDIT_USERNAME_MAX_BYTES` and the IP to `AUDIT_IP_MAX_BYTES`,
+    /// each on a character boundary.
+    ///
+    /// `ts` is the engine's `now`. `ip` is `None` on paths that have no IP. `state_at_time` is the account's
+    /// state before this event changed anything, or `None` when there is no account or it was not looked up.
+    pub fn new(ts: u64, username: &str, ip: Option<&str>, kind: AuditKind, state_at_time: Option<State>) -> Self {
+        Self {
+            ts,
+            username: cap(username, AUDIT_USERNAME_MAX_BYTES),
+            ip: ip.map(|ip| cap(ip, AUDIT_IP_MAX_BYTES)),
+            kind,
+            state_at_time,
+        }
+    }
+
+    pub fn ts(&self) -> u64 {
+        self.ts
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn ip(&self) -> Option<&str> {
+        self.ip.as_deref()
+    }
+
+    pub fn kind(&self) -> AuditKind {
+        self.kind
+    }
+
+    pub fn state_at_time(&self) -> Option<State> {
+        self.state_at_time
+    }
+}
+
+/// Returns at most `max` bytes of `s`, cut on a character boundary.
+fn cap(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or_default().to_string()
+}
+
+/// An event as read back from a store, with the id the store gave it (1, 2, 3, ... in insert order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub id: u64,
+    pub event: AuditEvent,
+}
+
 /// Where the engine keeps its user records.
 ///
 /// Records are passed by value: editing a returned record changes nothing until it is written back.
@@ -58,50 +196,115 @@ pub trait Store {
 
     /// Lists the usernames in the given migration state, in sorted order.
     fn names_in_state(&self, state: State) -> Result<Vec<String>, StoreError>;
+
+    /// Writes the record and appends the event, all-or-nothing.
+    fn put_user_audited(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<(), StoreError>;
+
+    /// Appends one event, for paths that change no record.
+    fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError>;
+
+    /// Writes every record and appends every event, all-or-nothing: on error, no record and no event is written.
+    fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError>;
+
+    /// Returns the newest `limit` events, oldest first (ascending id).
+    fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError>;
+
+    /// Returns the total number of stored events.
+    fn audit_count(&self) -> Result<usize, StoreError>;
 }
 
-/// Keeps all records in memory, sorted by username.
+/// The records and the audit log, behind one lock so an audited write is atomic.
+#[derive(Default)]
+struct Inner {
+    users: BTreeMap<String, UserRecord>,
+    /// Append-only and unbounded. Ids are 1, 2, 3, ... so the id of an entry is its index plus one.
+    audit: Vec<AuditRecord>,
+}
+
+impl Inner {
+    fn append(&mut self, event: AuditEvent) {
+        let id = self.audit.len() as u64 + 1;
+        self.audit.push(AuditRecord { id, event });
+    }
+}
+
+/// Keeps all records in memory, sorted by username, with an unbounded in-memory audit log.
 #[derive(Default)]
 pub struct MemoryStore {
-    users: Mutex<BTreeMap<String, UserRecord>>,
+    inner: Mutex<Inner>,
 }
 
 impl MemoryStore {
-    /// Locks the table. A lock poisoned by a panic elsewhere is reported as `Unavailable`.
-    fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<String, UserRecord>>, StoreError> {
-        self.users.lock().map_err(|_| StoreError::Unavailable)
+    /// Locks the store. A lock poisoned by a panic elsewhere is reported as `Unavailable`.
+    fn lock(&self) -> Result<MutexGuard<'_, Inner>, StoreError> {
+        self.inner.lock().map_err(|_| StoreError::Unavailable)
     }
 }
 
 impl Store for MemoryStore {
     fn get_user(&self, name: &str) -> Result<Option<UserRecord>, StoreError> {
-        Ok(self.lock()?.get(name).cloned())
+        Ok(self.lock()?.users.get(name).cloned())
     }
 
     fn put_user(&self, name: &str, user: UserRecord) -> Result<(), StoreError> {
-        self.lock()?.insert(name.to_string(), user);
+        self.lock()?.users.insert(name.to_string(), user);
         Ok(())
     }
 
     fn put_users(&self, batch: Vec<(String, UserRecord)>) -> Result<(), StoreError> {
         // One lock for the whole batch: once it is held, nothing below can fail.
-        let mut users = self.lock()?;
+        let mut inner = self.lock()?;
         for (name, user) in batch {
-            users.insert(name, user);
+            inner.users.insert(name, user);
         }
         Ok(())
     }
 
     fn user_count(&self) -> Result<usize, StoreError> {
-        Ok(self.lock()?.len())
+        Ok(self.lock()?.users.len())
     }
 
     fn count_in_state(&self, state: State) -> Result<usize, StoreError> {
-        Ok(self.lock()?.values().filter(|u| u.state == state).count())
+        Ok(self.lock()?.users.values().filter(|u| u.state == state).count())
     }
 
     fn names_in_state(&self, state: State) -> Result<Vec<String>, StoreError> {
-        Ok(self.lock()?.iter().filter(|(_, u)| u.state == state).map(|(n, _)| n.clone()).collect())
+        Ok(self.lock()?.users.iter().filter(|(_, u)| u.state == state).map(|(n, _)| n.clone()).collect())
+    }
+
+    fn put_user_audited(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<(), StoreError> {
+        // Once the lock is held, nothing below can fail.
+        let mut inner = self.lock()?;
+        inner.users.insert(name.to_string(), user);
+        inner.append(event);
+        Ok(())
+    }
+
+    fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError> {
+        self.lock()?.append(event);
+        Ok(())
+    }
+
+    fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
+        // Once the lock is held, nothing below can fail.
+        let mut inner = self.lock()?;
+        for (name, user) in batch {
+            inner.users.insert(name, user);
+        }
+        for event in events {
+            inner.append(event);
+        }
+        Ok(())
+    }
+
+    fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        let inner = self.lock()?;
+        let start = inner.audit.len().saturating_sub(limit);
+        Ok(inner.audit.get(start..).unwrap_or_default().to_vec())
+    }
+
+    fn audit_count(&self) -> Result<usize, StoreError> {
+        Ok(self.lock()?.audit.len())
     }
 }
 
@@ -114,10 +317,24 @@ mod tests {
     fn poisoned_memory_store_reports_unavailable_instead_of_panicking() {
         let s = MemoryStore::default();
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = s.users.lock().unwrap();
+            let _guard = s.inner.lock().unwrap();
             panic!("poison the lock on purpose");
         }));
         assert_eq!(s.user_count(), Err(StoreError::Unavailable));
         assert!(s.get_user("anyone").is_err());
+    }
+
+    #[test]
+    fn audit_kind_texts_are_unique_and_round_trip() {
+        let texts: Vec<&str> = AuditKind::ALL.iter().map(|k| k.as_text()).collect();
+        let mut unique = texts.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), AuditKind::ALL.len());
+        for kind in AuditKind::ALL {
+            assert_eq!(AuditKind::from_text(kind.as_text()), Some(kind));
+        }
+        assert_eq!(AuditKind::from_text("LoginSucceeded"), None);
+        assert_eq!(AuditKind::from_text(""), None);
     }
 }
