@@ -1,29 +1,56 @@
-# Step 3E, Checkpoint 1: STOPPED, John has no raw-md5 or argon2 format
+# Step 3E, Checkpoint 1: `export --db`, John attempts, and the offline-attack evidence
 
-**State:** branch `step3e/docs-and-offline-attack` = main = `1412251`, no new commits. CI for that commit: run 50011848626 (main), success. No CLI code written yet: without John, the export has nothing to feed, so I stopped before any code change.
+**Commits on `step3e/docs-and-offline-attack`:** `978ae1d` (CLI) and `fde6649` (evidence).
+**CI:** run 50016590115 on `fde6649`: **success** (206 engine + 6 CLI tests).
+This report replaces the earlier "stopped" version of this file, which is kept in git history (`3d94d6b`).
 
-## What was installed (approved; outside the repo)
-- **Command:** `sudo apt-get update && sudo apt-get install -y john`, exit 0.
-- **Packages:** `john 1.9.0-2build1` and `john-data 1.9.0-2build1` (Ubuntu 24.04.5 LTS), binary `/usr/sbin/john`.
-- **Side effect:** the first run created `~/.john/` (outside the repo).
-- **The repo** is untouched: `git status` is clean before and after.
-- **Version line:** `John the Ripper password cracker, version 1.9.0` (Solar Designer's *core* build, not jumbo). It runs 2 OpenMP threads.
-- **Machine:** 2 CPUs, AMD EPYC 7763 64-Core Processor.
+## John the Ripper: not usable here (no John number was measured on this machine)
+- **apt core build:** `john` 1.9.0-2build1 had no `raw-md5` and no `argon2`. It was removed with `apt-get remove -y john john-data`; dpkg shows `rc` (config files only).
+- **Jumbo source:**
+  - **Tag:** the release tag is `1.9.0-Jumbo-1`, with a capital J; no lowercase `1.9.0-jumbo-1` exists. I treated it as the tag you meant (flagged here).
+  - **Commit:** `a16c8a76259ab870c07e5123c237b1900402d9a6`, cloned to `~/tools/john`, outside the repo.
+  - **Build packages:** all 6 were already installed. `apt-get install` upgraded openssl, libssl3t64 and libssl-dev to 3.0.13-0ubuntu3.18.
+- **Build results:**
+  - `./configure && make -sj2` with gcc 13.3.0: `blake2.h:112: size of array element is not a multiple of its alignment` (in `argon2_core_plug.o`).
+  - The one fix attempt, `./configure CC=clang` (clang 18.1.3), fails on the same lines.
+  - I stopped there. No other source, fork, snap, binary or source patch was tried. Details are in `docs/evidence/environment.txt`.
 
-## Formats check
-- **`john --list=formats`:** `Unknown option`. The core build has no `--list`.
-- **Formats from `john` usage and `john --test=0`:** `descrypt/bsdicrypt/md5crypt/bcrypt/LM/AFS/tripcode/dummy/crypt`.
-  - **raw-md5:** missing. md5crypt is the salted `$1$` crypt, a different scheme from an unsalted hex MD5.
-  - **argon2:** missing.
-- **Decision:** both are missing, so nothing else was built or downloaded, per your rule.
+## `export --db PATH` (`978ae1d`, CLI only, no engine change, no new dependency)
+- **Creating the file:** `create_new_db` opens the path with `create_new(true)` and `mode(0o600)` on Unix, then calls `SqliteStore::open`.
+  - An existing path gives `error: PATH already exists; choose a new path (nothing was changed)` and exit 2. The check and the creation are one step, so there is no race.
+  - If the open fails, the empty file just created is removed.
+- **Writing the slices:** the body of `cmd_export` moved into a generic `write_slices<S: Store>`. The MD5 slice is now read from the store *before* the logins and the Argon2id slice *after*. Without `--db`, `md5_slice.txt` and `answer_key.txt` are byte-identical to v0.0.8 (checked with `cmp`, 50 accounts).
+- **Help:** gains `--db PATH  build the accounts in a NEW SQLite file and export from it (refuses an existing file)`.
+- **Tests (4 new; CLI 2 → 6):**
+  - `export_db_option_is_parsed`
+  - `export_db_refuses_an_existing_file_and_leaves_it_untouched`
+  - `export_db_file_is_owner_only` (Unix)
+  - `export_db_slices_match_the_accounts_in_the_file`: re-opens the file, checks that `export_hashes` equals `argon2_slice.txt`, that each hash verifies and its state is Migrated, and that the MD5 lines equal `md5_hex(password)`.
+- **By hand:** mode 600, and no `-wal`/`-shm` left after a clean close. A second run on the same path and `--db` without a value both exit 2.
 
-## Fallback options (your decision)
-1. **Reuse `john_results/`.** Cite it verbatim and label it "earlier run, 2026-11-30, john 1.9.0-jumbo, password.lst, different hardware, hashes from the MemoryStore export, not from SQLite".
-   - **Plus:** still add `export --db` and its tests, and record in `docs/evidence/` that the SQLite export produces the same slice format: `user_version`, counts, sha256 of the MD5 slice and `cmp` with the CSV MD5 slice. No cracking numbers would be claimed for this machine.
-2. **Same-machine numbers without John.** The project's own built-in dictionary attack (menu option 6) can be run on the SQLite export, with MD5 and Argon2id timed in one run. It is labelled "project's own attacker, not John": it shows relative cost on this machine, not a tool's real crack rate.
-3. **A jumbo John from another source** (snap `john-the-ripper`, or a source build of openwall/john `bleeding-jumbo`). This would be a download or build that you have not approved. I have not tried it.
-4. **hashcat from apt.** Ubuntu 24.04 ships 6.2.6, which (to my knowledge) has no Argon2 mode, and it needs OpenCL. I have not checked; I'd say this is unlikely to help.
+## The measurement (`docs/evidence/`; option 2, labelled "the project's own attacker, not John")
+- **Export:** `export --db john_demo/accounts.db` (in the ignored `john_demo/`): 2500 accounts in 64.7 s.
+  - The file: `user_version` 3, 2500 migrated, 5000 audit rows, 3 triggers, every hash at m=19456,t=2,p=1.
+  - The evidence keeps the sha256 of each slice, not the hashes.
+- **Attacker:** the menu's unchanged `crack_md5` and `crack_argon2`, single-threaded, reading the exported files through a scratch-only `crack-files` command. Its patch is committed as `own_attacker_harness.patch` (CRLF; `git apply` verified, not merged into the code).
+- **Runs:** 3 runs, MD5 then Argon2id back to back, `wordlist.txt` (5000 words), a 60 s limit per stage. `password.lst` was not used: there is no working jumbo build.
 
-**My recommendation:** 1 + 2 together. They are honest, need no new downloads, and give a same-machine MD5 vs Argon2id comparison, clearly labelled. Option 3 is the only way to get real John numbers on SQLite-exported hashes.
+| Measured | MD5 (runs 1/2/3) | Argon2id OWASP (runs 1/2/3) |
+|---|---|---|
+| Cracked within 60 s | 1000 weak + 0 strong (each run) | 0 + 0 (each run) |
+| Wall time | 5.6 / 5.9 / 7.3 ms (whole list) | 60.0 s (limit) |
+| Guesses/s | 888,714 / 851,539 / 685,460 | 54.7 / 54.0 / 52.3 |
 
-The installed core `john` can be removed with `sudo apt-get remove john john-data` if you want; I left it installed.
+**Why Argon2id cracked nothing:** in 60 s it covered word 1 and part of word 2 against all 2500 salts, and the earliest weak password is word 5 (the median is word 763).
+
+**Computed, not measured:**
+- Per-guess cost ratio: 16,247 / 15,769 / 13,106 times.
+- Exhausting the list would take about 64 h; MD5 took under 8 ms.
+
+**Option 1:** `john_results/` is cited in `results.md` only as "earlier run, 2026-11-30, jumbo, password.lst, other hardware, MemoryStore export".
+
+## Verification
+- Tests: 206 engine + 6 CLI pass. Clippy shows only the 2 known warnings. CRLF is kept in `main.rs`.
+- Demo masked-identical to v0.0.8 (118 lines).
+- **Not committed:** the `.db` file, the slices, pot files and passwords. A scan of `docs/evidence/` found no Argon2 PHC string and no 32-hex MD5.
+- **Left outside the repo:** `~/tools/john` (the failed build), `~/.john/`, the scratch harness, and `john_demo/` (ignored).
