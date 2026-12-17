@@ -1,11 +1,13 @@
 use engine::auth::Engine;
 use engine::kdf::{md5_hex, OWASP, SIM_FAST};
 use engine::policy::{DormantStrategy, LoginOutcome, Policy, State};
-use engine::store::StoreError;
+use engine::sqlite_store::SqliteStore;
+use engine::store::{Store, StoreError};
 use engine::sim::{build_engine, data_path, prepare_users, simulate, DataUser, Rng, Tier, CRED_CSV, DAY, DB_CSV};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const GROUP_NUMBER: u32 = 14;
@@ -280,12 +282,14 @@ fn cmd_inspect(args: &[String]) {
 struct ExportArgs {
     count: usize,
     dir: String,
+    db: Option<String>,
 }
 
-/// Parses `export [--count N] [--dir DIR]`.
+/// Parses `export [--count N] [--dir DIR] [--db PATH]`.
 fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
     let mut count = usize::MAX; // all accounts by default
     let mut dir = "john_demo".to_string();
+    let mut db = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -299,10 +303,73 @@ fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
             "--dir" => {
                 dir = it.next().ok_or("--dir needs a folder name")?.to_string();
             }
+            "--db" => {
+                let v = it.next().ok_or("--db needs a file path")?;
+                if v.is_empty() {
+                    return Err("--db needs a file path".to_string());
+                }
+                db = Some(v.to_string());
+            }
             other => return Err(format!("unexpected argument '{}'", other)),
         }
     }
-    Ok(ExportArgs { count, dir })
+    Ok(ExportArgs { count, dir, db })
+}
+
+/// Creates a NEW database file (owner-only on Unix) and opens it as a store. An existing path is refused
+/// (code 2) and left untouched: `create_new` makes the check and the creation one step.
+fn create_new_db(path: &Path) -> Result<SqliteStore, (i32, String)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => (2, format!("{} already exists; choose a new path (nothing was changed)", path.display())),
+        _ => (1, format!("cannot create {} ({})", path.display(), e)),
+    })?;
+    SqliteStore::open(path).map_err(|e| {
+        let _ = std::fs::remove_file(path); // only the empty file created just above
+        (1, format!("cannot open {} as a database ({})", path.display(), e))
+    })
+}
+
+/// Writes the three files for `slice` from the accounts in `eng`'s store and returns how many accounts it wrote.
+fn write_slices<S: Store>(eng: &mut Engine<S>, slice: &[DataUser], dir: &Path) -> usize {
+    let n = slice.len();
+    let names: Vec<String> = slice.iter().map(|u| u.username.clone()).collect();
+
+    // BEFORE: the unsalted-MD5 table as stored, one `username:hash` per line (hashcat -m 0 / john --format=raw-md5).
+    let md5_path = dir.join("md5_slice.txt");
+    let mut md5_file = BufWriter::new(File::create(&md5_path).expect("create md5_slice.txt"));
+    for (name, stored) in or_exit(eng.export_hashes(&names)) {
+        writeln!(md5_file, "{}:{}", name, stored).expect("write md5 line");
+    }
+    md5_file.flush().ok();
+
+    // AFTER: migrate the same slice through the actual rehash-on-login mechanism at OWASP parameters.
+    // Distinct IPs and timestamps keep the per-IP / per-account throttles from interfering.
+    println!("  migrating {} accounts via rehash-on-login at OWASP params (a few seconds)...", n);
+    for (i, u) in slice.iter().enumerate() {
+        or_exit(eng.login(&u.username, &u.password, &u.ip, 1 + i as u64));
+    }
+    let argon_path = dir.join("argon2_slice.txt");
+    let mut argon_file = BufWriter::new(File::create(&argon_path).expect("create argon2_slice.txt"));
+    for (name, stored) in or_exit(eng.export_hashes(&names)) {
+        writeln!(argon_file, "{}:{}", name, stored).expect("write argon2 line");
+    }
+    argon_file.flush().ok();
+
+    // Scoring key: which accounts are weak vs strong (labels only, never plaintext).
+    let key_path = dir.join("answer_key.txt");
+    let mut key_file = BufWriter::new(File::create(&key_path).expect("create answer_key.txt"));
+    for u in slice {
+        writeln!(key_file, "{}:{}", u.username, if u.is_weak { "weak" } else { "strong" }).expect("write key line");
+    }
+    key_file.flush().ok();
+    n
 }
 
 /// Writes the before/after hash slices that the cracking demo (crack_demo.sh) feeds to John the Ripper:
@@ -330,38 +397,27 @@ fn cmd_export(args: &[String]) {
         std::process::exit(1);
     }
 
-    // BEFORE: the unsalted-MD5 table, one `username:hash` per line (hashcat -m 0 / john --format=raw-md5).
-    let md5_path = dir.join("md5_slice.txt");
-    let mut md5_file = BufWriter::new(File::create(&md5_path).expect("create md5_slice.txt"));
-    for u in slice {
-        writeln!(md5_file, "{}:{}", u.username, u.md5_hash).expect("write md5 line");
-    }
-    md5_file.flush().ok();
+    // The accounts live in memory (default) or in a NEW SQLite file (--db); either way both slices are read
+    // back from the store, the MD5 one before migration and the Argon2id one after.
+    let policy = Policy::new(OWASP, DormantStrategy::Wrap, u64::MAX / 2);
+    let n = match &opts.db {
+        None => write_slices(&mut build_engine(slice, policy), slice, &dir),
+        Some(path) => {
+            let store = create_new_db(Path::new(path)).unwrap_or_else(|(code, msg)| {
+                eprintln!("error: {}", msg);
+                std::process::exit(code)
+            });
+            let mut eng = Engine::with_store(policy, store);
+            for u in slice {
+                or_exit(eng.import_md5_hash(&u.username, &u.md5_hash, 0));
+            }
+            let n = write_slices(&mut eng, slice, &dir);
+            println!("  database: {} (new SQLite file, schema v3, {} accounts)", path, or_exit(eng.user_count()));
+            n
+        }
+    };
 
-    // AFTER: migrate the same slice through the actual rehash-on-login mechanism at OWASP parameters.
-    // Distinct IPs and timestamps keep the per-IP / per-account throttles from interfering.
-    let mut eng = build_engine(slice, Policy::new(OWASP, DormantStrategy::Wrap, u64::MAX / 2));
-    println!("  migrating {} accounts via rehash-on-login at OWASP params (a few seconds)...", n);
-    for (i, u) in slice.iter().enumerate() {
-        or_exit(eng.login(&u.username, &u.password, &u.ip, 1 + i as u64));
-    }
-    let argon_path = dir.join("argon2_slice.txt");
-    let mut argon_file = BufWriter::new(File::create(&argon_path).expect("create argon2_slice.txt"));
-    let names: Vec<String> = slice.iter().map(|u| u.username.clone()).collect();
-    for (name, stored) in or_exit(eng.export_hashes(&names)) {
-        writeln!(argon_file, "{}:{}", name, stored).expect("write argon2 line");
-    }
-    argon_file.flush().ok();
-
-    // Scoring key: which accounts are weak vs strong (labels only, never plaintext).
-    let key_path = dir.join("answer_key.txt");
-    let mut key_file = BufWriter::new(File::create(&key_path).expect("create answer_key.txt"));
     let weak = slice.iter().filter(|u| u.is_weak).count();
-    for u in slice {
-        writeln!(key_file, "{}:{}", u.username, if u.is_weak { "weak" } else { "strong" }).expect("write key line");
-    }
-    key_file.flush().ok();
-
     println!("\nWrote {} accounts ({} weak / {} strong) to {}:", n, weak, n - weak, dir.display());
     println!("  md5_slice.txt     (before: unsalted MD5)");
     println!("  argon2_slice.txt  (after: Argon2id, per-user salt, OWASP m=19MiB t=2 p=1)");
@@ -452,9 +508,10 @@ fn print_usage() {
         "      --strategy wrap|expire   how never-logged-in accounts are handled at the day-{} deadline (default wrap)",
         DEADLINE_DAY
     );
-    println!("  cargo run -- export [--count N] [--dir DIR] write John/hashcat hash files for the cracking demo");
+    println!("  cargo run -- export [--count N] [--dir DIR] [--db PATH] write John/hashcat hash files for the cracking demo");
     println!("      --count N                how many accounts to export (default all)");
     println!("      --dir DIR                output folder under the project (default john_demo)");
+    println!("      --db PATH                build the accounts in a NEW SQLite file and export from it (refuses an existing file)");
     println!("  cargo run -- tune [--target-ms N] [--max-mib N] recommend Argon2id parameters for this machine (reads and changes nothing)");
     println!("      --target-ms N            time budget for one hash (default 250)");
     println!("      --max-mib N              memory ceiling in MiB, 19 to 128 (default 128)");
@@ -785,5 +842,92 @@ mod tests {
         ] {
             assert!(parse_tune_args(&args(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// A fresh path under the system temp folder; the folder (and anything in it) is removed on drop.
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("pme-cli-{}-{}-{}", tag, std::process::id(), nanos));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn export_db_option_is_parsed() {
+        assert_eq!(parse_export_args(&[]).unwrap().db, None);
+        let a = parse_export_args(&args(&["--db", "x/accounts.db", "--count", "3"])).unwrap();
+        assert_eq!((a.db.as_deref(), a.count), (Some("x/accounts.db"), 3));
+        assert!(parse_export_args(&args(&["--db"])).is_err());
+        assert!(parse_export_args(&args(&["--db", ""])).is_err());
+    }
+
+    #[test]
+    fn export_db_refuses_an_existing_file_and_leaves_it_untouched() {
+        let tmp = TempDir::new("exists");
+        let path = tmp.0.join("accounts.db");
+        std::fs::write(&path, b"not mine").unwrap();
+        match create_new_db(&path) {
+            Err((code, msg)) => assert!(code == 2 && msg.contains("already exists"), "{code} {msg}"),
+            Ok(_) => panic!("an existing file was reused"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"not mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_db_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("mode");
+        let path = tmp.0.join("accounts.db");
+        let store = create_new_db(&path).unwrap();
+        drop(store);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn export_db_slices_match_the_accounts_in_the_file() {
+        let tmp = TempDir::new("slices");
+        let path = tmp.0.join("accounts.db");
+        let users: Vec<DataUser> = prepare_users().into_iter().take(4).collect();
+        let policy = || Policy::new(SIM_FAST, DormantStrategy::Wrap, u64::MAX / 2);
+        let mut eng = Engine::with_store(policy(), create_new_db(&path).unwrap());
+        for u in &users {
+            eng.import_md5_hash(&u.username, &u.md5_hash, 0).unwrap();
+        }
+        assert_eq!(write_slices(&mut eng, &users, &tmp.0), 4);
+        drop(eng);
+
+        let read = |file: &str| -> Vec<(String, String)> {
+            std::fs::read_to_string(tmp.0.join(file))
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let (n, h) = l.split_once(':').unwrap();
+                    (n.to_string(), h.to_string())
+                })
+                .collect()
+        };
+        let md5 = read("md5_slice.txt");
+        let argon = read("argon2_slice.txt");
+        // The MD5 slice is the legacy hash of each account's password, in order.
+        assert_eq!(md5, users.iter().map(|u| (u.username.clone(), md5_hex(&u.password))).collect::<Vec<_>>());
+        // The Argon2id slice is exactly what the file holds after the migration, and each hash verifies.
+        let mut reopened = Engine::with_store(policy(), SqliteStore::open(&path).unwrap());
+        let names: Vec<String> = users.iter().map(|u| u.username.clone()).collect();
+        assert_eq!(argon, reopened.export_hashes(&names).unwrap());
+        for (u, (_, stored)) in users.iter().zip(&argon) {
+            assert!(stored.starts_with("$argon2id$") && SIM_FAST.verify(&u.password, stored), "{}", u.username);
+            assert_eq!(reopened.state_of(&u.username).unwrap(), Some(State::Migrated));
+        }
+        let key = std::fs::read_to_string(tmp.0.join("answer_key.txt")).unwrap();
+        assert_eq!(key.lines().count(), 4);
     }
 }
