@@ -242,3 +242,292 @@ impl Engine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kdf::SIM_FAST;
+
+    const DEADLINE: u64 = 100_000;
+    const PW: &str = "right-pw";
+    const IP: &str = "10.0.0.1";
+
+    /// Builds an engine whose listed accounts all start as MD5 of `PW`, last seen at t=0.
+    fn engine_with(strategy: DormantStrategy, names: &[&str]) -> Engine {
+        let mut e = Engine::new(Policy::new(SIM_FAST, strategy, DEADLINE));
+        for name in names {
+            e.import_md5_hash(name, &md5_hex(PW), 0);
+        }
+        e
+    }
+
+    fn hash(e: &Engine, name: &str) -> String {
+        e.users[name].hash.clone()
+    }
+
+    fn is_migrating_success(out: LoginOutcome, expected_from: State) -> bool {
+        out == LoginOutcome::Success { migrated_now: true, from: expected_from }
+    }
+
+    // ---------- a) correct password on an md5 account ----------
+    #[test]
+    fn correct_password_migrates_md5_account() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        assert!(is_migrating_success(e.login("alice", PW, IP, 100), State::Md5));
+        assert_eq!(e.state_of("alice"), Some(State::Migrated));
+        assert!(hash(&e, "alice").starts_with("$argon2id$"));
+        assert!(!hash(&e, "alice").contains(&md5_hex(PW)));
+        // The new hash is of the password itself, not of its MD5.
+        assert!(SIM_FAST.verify(PW, &hash(&e, "alice")));
+    }
+
+    #[test]
+    fn second_login_does_not_rehash() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.login("alice", PW, IP, 100);
+        let before = hash(&e, "alice");
+        let out = e.login("alice", PW, IP, 101);
+        assert_eq!(out, LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+        assert_eq!(hash(&e, "alice"), before);
+    }
+
+    // ---------- b) wrong password never migrates ----------
+    #[test]
+    fn wrong_password_never_migrates() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        let out = e.login("alice", "wrong", IP, 100);
+        assert_eq!(out, LoginOutcome::InvalidCredentials { retry_at: 102 });
+        assert_eq!(e.state_of("alice"), Some(State::Md5));
+        assert_eq!(hash(&e, "alice"), md5_hex(PW));
+    }
+
+    // ---------- c) per-account backoff ----------
+    #[test]
+    fn account_backoff_blocks_even_the_right_password_until_retry_at() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        assert_eq!(e.login("alice", "wrong", IP, 100), LoginOutcome::InvalidCredentials { retry_at: 102 });
+        let blocked = LoginOutcome::Throttled { scope: Scope::Account, retry_at: 102 };
+        assert_eq!(e.login("alice", PW, IP, 100), blocked);
+        assert_eq!(e.login("alice", PW, IP, 101), blocked);
+        assert!(is_migrating_success(e.login("alice", PW, IP, 102), State::Md5));
+    }
+
+    #[test]
+    fn account_backoff_doubles_and_success_resets_it() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        assert_eq!(e.login("alice", "wrong", IP, 100), LoginOutcome::InvalidCredentials { retry_at: 102 });
+        assert_eq!(e.login("alice", "wrong", IP, 102), LoginOutcome::InvalidCredentials { retry_at: 106 });
+        assert_eq!(e.users["alice"].failures, 2);
+        e.login("alice", PW, IP, 106);
+        assert_eq!(e.users["alice"].failures, 0);
+        assert_eq!(e.users["alice"].next_allowed, 0);
+        // The next failure starts again from the 2 second delay.
+        assert_eq!(e.login("alice", "wrong", IP, 200), LoginOutcome::InvalidCredentials { retry_at: 202 });
+    }
+
+    #[test]
+    fn account_throttled_attempts_are_not_counted_as_failures() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.login("alice", "wrong", IP, 100);
+        for _ in 0..10 {
+            assert!(matches!(e.login("alice", "wrong", IP, 101), LoginOutcome::Throttled { scope: Scope::Account, .. }));
+        }
+        assert_eq!(e.users["alice"].failures, 1);
+        assert_eq!(e.ips[IP].failures, 1);
+    }
+
+    // ---------- d) unknown usernames ----------
+    #[test]
+    fn unknown_username_is_invalid_and_counts_against_the_ip() {
+        let mut e = engine_with(DormantStrategy::Wrap, &[]);
+        assert!(matches!(e.login("ghost", PW, IP, 100), LoginOutcome::InvalidCredentials { .. }));
+        assert_eq!(e.ips[IP].failures, 1);
+        assert_eq!(e.state_of("ghost"), None);
+    }
+
+    /// Surprising: the retry_at value tells a caller whether the username exists.
+    #[test]
+    fn retry_at_differs_between_unknown_and_known_usernames() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        assert_eq!(e.login("ghost", "wrong", "10.0.0.1", 100), LoginOutcome::InvalidCredentials { retry_at: 100 });
+        assert_eq!(e.login("alice", "wrong", "10.0.0.2", 100), LoginOutcome::InvalidCredentials { retry_at: 102 });
+    }
+
+    // ---------- e) per-IP throttle ----------
+    /// Surprising: with 5 free failures, the 6th attempt is still evaluated and only the 7th is throttled.
+    #[test]
+    fn ip_is_throttled_after_the_sixth_failure() {
+        let names = ["u1", "u2", "u3", "u4", "u5", "u6", "u7"];
+        let mut e = engine_with(DormantStrategy::Wrap, &names);
+        for name in &names[..6] {
+            assert_eq!(e.login(name, "wrong", IP, 100), LoginOutcome::InvalidCredentials { retry_at: 102 });
+        }
+        // Even a correct password is refused from this IP, while another IP is unaffected.
+        assert_eq!(e.login("u7", PW, IP, 100), LoginOutcome::Throttled { scope: Scope::Ip, retry_at: 102 });
+        assert!(is_migrating_success(e.login("u7", PW, "10.0.0.2", 100), State::Md5));
+    }
+
+    #[test]
+    fn sixth_attempt_with_correct_password_still_succeeds() {
+        let names = ["u1", "u2", "u3", "u4", "u5", "u6"];
+        let mut e = engine_with(DormantStrategy::Wrap, &names);
+        for name in &names[..5] {
+            e.login(name, "wrong", IP, 100);
+        }
+        assert!(is_migrating_success(e.login("u6", PW, IP, 100), State::Md5));
+    }
+
+    /// The block itself lifts at retry_at; the failure count survives until the window passes.
+    #[test]
+    fn ip_block_lifts_at_retry_at_but_keeps_escalating_within_the_window() {
+        let mut e = engine_with(DormantStrategy::Wrap, &[]);
+        for i in 0..6 {
+            e.login(&format!("ghost{}", i), "wrong", IP, 100);
+        }
+        assert_eq!(e.login("ghost6", "wrong", IP, 102), LoginOutcome::InvalidCredentials { retry_at: 106 });
+        assert!(matches!(e.login("ghost7", "wrong", IP, 105), LoginOutcome::Throttled { scope: Scope::Ip, .. }));
+    }
+
+    #[test]
+    fn ip_failures_are_forgotten_after_the_window() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        for i in 0..6 {
+            e.login(&format!("ghost{}", i), "wrong", IP, 100);
+        }
+        let after_window = 100 + e.policy.ip_window_secs + 1;
+        e.login("ghost6", "wrong", IP, after_window);
+        assert_eq!(e.ips[IP].failures, 1);
+        assert!(is_migrating_success(e.login("alice", PW, IP, after_window), State::Md5));
+    }
+
+    /// Surprising: unlike the account counter, the IP counter is not cleared by a successful login.
+    #[test]
+    fn successful_login_does_not_reset_ip_failures() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.login("ghost", "wrong", IP, 100);
+        e.login("alice", PW, IP, 101);
+        assert_eq!(e.ips[IP].failures, 1);
+    }
+
+    // ---------- f) expire strategy ----------
+    #[test]
+    fn expire_strategy_still_migrates_just_before_the_deadline() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice"]);
+        assert!(is_migrating_success(e.login("alice", PW, IP, DEADLINE - 1), State::Md5));
+    }
+
+    #[test]
+    fn expire_strategy_requires_reset_at_the_deadline() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice"]);
+        assert_eq!(e.login("alice", PW, IP, DEADLINE), LoginOutcome::PasswordResetRequired);
+        assert_eq!(e.state_of("alice"), Some(State::Expired));
+        assert_eq!(hash(&e, "alice"), "");
+    }
+
+    #[test]
+    fn reset_password_migrates_an_expired_account() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice"]);
+        e.login("alice", PW, IP, DEADLINE);
+        assert!(e.reset_password("alice", "new-pw", DEADLINE + 1));
+        assert_eq!(e.state_of("alice"), Some(State::Migrated));
+        assert!(matches!(e.login("alice", PW, IP, DEADLINE + 2), LoginOutcome::InvalidCredentials { .. }));
+        let out = e.login("alice", "new-pw", IP, DEADLINE + 4);
+        assert_eq!(out, LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+        assert!(!e.reset_password("ghost", "new-pw", DEADLINE + 5));
+    }
+
+    /// Surprising: an expired account answers PasswordResetRequired to any password, and no failure is counted.
+    #[test]
+    fn expired_account_is_revealed_without_the_right_password() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice"]);
+        assert_eq!(e.login("alice", "wrong", IP, DEADLINE), LoginOutcome::PasswordResetRequired);
+        assert!(!e.ips.contains_key(IP));
+    }
+
+    // ---------- g) expire_dormant ----------
+    #[test]
+    fn expire_dormant_does_nothing_before_the_deadline() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice", "bob"]);
+        assert_eq!(e.expire_dormant(DEADLINE - 1), 0);
+        assert_eq!(e.counts().md5, 2);
+        assert_eq!(hash(&e, "alice"), md5_hex(PW));
+    }
+
+    #[test]
+    fn expire_dormant_expires_only_remaining_md5_accounts() {
+        let mut e = engine_with(DormantStrategy::Expire, &["alice", "bob", "carol"]);
+        e.login("alice", PW, IP, 100);
+        assert_eq!(e.expire_dormant(DEADLINE), 2);
+        assert_eq!(e.state_of("alice"), Some(State::Migrated));
+        for name in ["bob", "carol"] {
+            assert_eq!(e.state_of(name), Some(State::Expired));
+            assert_eq!(hash(&e, name), "");
+        }
+        assert_eq!(e.expire_dormant(DEADLINE), 0);
+    }
+
+    // ---------- h) wrap strategy ----------
+    #[test]
+    fn wrap_only_touches_accounts_dormant_long_enough() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["dormant"]);
+        e.import_md5_hash("recent", &md5_hex(PW), 501);
+        assert_eq!(e.wrap_dormant_users(1_000, 500), 1);
+        assert_eq!(e.state_of("dormant"), Some(State::WrappedMd5));
+        assert!(hash(&e, "dormant").starts_with("$argon2id$"));
+        assert!(SIM_FAST.verify(&md5_hex(PW), &hash(&e, "dormant")));
+        assert_eq!(e.state_of("recent"), Some(State::Md5));
+        assert_eq!(hash(&e, "recent"), md5_hex(PW));
+        // Exactly 500 seconds of inactivity is enough.
+        assert_eq!(e.wrap_dormant_users(1_001, 500), 1);
+    }
+
+    #[test]
+    fn correct_login_unwraps_to_a_direct_argon2id_hash() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.wrap_dormant_users(1_000, 500);
+        assert!(is_migrating_success(e.login("alice", PW, IP, 1_001), State::WrappedMd5));
+        assert_eq!(e.state_of("alice"), Some(State::Migrated));
+        assert!(SIM_FAST.verify(PW, &hash(&e, "alice")));
+        assert!(!SIM_FAST.verify(&md5_hex(PW), &hash(&e, "alice")));
+    }
+
+    #[test]
+    fn wrong_password_does_not_convert_a_wrapped_account() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.wrap_dormant_users(1_000, 500);
+        let before = hash(&e, "alice");
+        assert!(matches!(e.login("alice", "wrong", IP, 1_001), LoginOutcome::InvalidCredentials { .. }));
+        assert_eq!(e.state_of("alice"), Some(State::WrappedMd5));
+        assert_eq!(hash(&e, "alice"), before);
+    }
+
+    // ---------- i) counts ----------
+    #[test]
+    fn counts_match_states_after_mixed_operations() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["active", "dormant"]);
+        e.import_md5_hash("recent1", &md5_hex(PW), DEADLINE - 10);
+        e.import_md5_hash("recent2", &md5_hex(PW), DEADLINE - 10);
+        e.login("active", PW, IP, 100);
+        e.login("recent1", "wrong", IP, 100);
+        e.wrap_dormant_users(DEADLINE, 500);
+        let c = e.counts();
+        assert_eq!((c.md5, c.wrapped, c.migrated, c.expired), (2, 1, 1, 0));
+        // Surprising: both batch jobs run whatever strategy the policy selected.
+        assert_eq!(e.expire_dormant(DEADLINE), 2);
+        e.reset_password("recent2", "new-pw", DEADLINE);
+        e.import_md5_hash("late", &md5_hex(PW), DEADLINE);
+        let c = e.counts();
+        assert_eq!((c.md5, c.wrapped, c.migrated, c.expired), (1, 1, 2, 1));
+    }
+
+    // ---------- import ----------
+    /// Surprising: importing an existing username silently replaces a migrated account with MD5.
+    #[test]
+    fn reimport_downgrades_a_migrated_account() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
+        e.login("alice", PW, IP, 100);
+        e.import_md5_hash("alice", &md5_hex("other"), 200);
+        assert_eq!(e.state_of("alice"), Some(State::Md5));
+        assert_eq!(hash(&e, "alice"), md5_hex("other"));
+    }
+}
