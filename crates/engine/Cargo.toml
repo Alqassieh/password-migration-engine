@@ -8,3 +8,4 @@ argon2 = "0.5"
 md-5 = "0.10"
 # Not named in the code, but required: it enables the getrandom feature that argon2's OsRng needs.
 rand = "0.8"
+rusqlite = { version = "0.44.0", features = ["bundled"] }

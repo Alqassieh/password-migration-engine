@@ -11,3 +11,10 @@ john.log
 
 # JetBrains IDE
 /.idea/
+
+# SQLite databases (never commit account data)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
