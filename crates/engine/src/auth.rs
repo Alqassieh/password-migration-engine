@@ -161,13 +161,15 @@ impl<S: Store> Engine<S> {
     /// Exclusive admin operation: it must not run while logins are in flight, in this process or in any other
     /// process sharing the database.
     ///
-    /// Never overwrites: if the name already exists, in any state, nothing is written, no event is stored, and
-    /// the result is `AlreadyExists`. The check and the insert are one atomic store call, so a concurrent import
-    /// of the same name cannot slip in between.
+    /// Never overwrites: if the name already exists, in any state, the account is not changed and the result is
+    /// `AlreadyExists`. The check and the write are one atomic store call, so a concurrent import of the same name
+    /// cannot slip in between.
     ///
-    /// A new account gets an `AccountImported` audit event (state before: none) in the same store call. This
-    /// method has no `now`, so the event's timestamp is `last_login` as given; the event id, not its timestamp,
-    /// gives the true order of imports.
+    /// Either answer is audited in that same store call: a new account gets an `AccountImported` event (state
+    /// before: none), and a refusal gets an `AccountImportRefused` event carrying the existing account's state.
+    /// Under the strict audit policy, a refusal whose event cannot be stored returns `Err`. This method has no
+    /// `now`, so the event's timestamp is `last_login` as given; the event id, not its timestamp, gives the true
+    /// order of imports.
     pub fn import_md5_hash(&mut self, name: &str, existing_md5_hash: &str, last_login: u64) -> Result<ImportOutcome, StoreError> {
         let user = UserRecord {
             hash: existing_md5_hash.to_lowercase(),
@@ -176,8 +178,10 @@ impl<S: Store> Engine<S> {
             next_allowed: 0,
             last_login,
         };
-        let event = AuditEvent::new(last_login, name, None, AuditKind::AccountImported, None);
-        if self.store.insert_user_audited_if_absent(name, user, event)? {
+        let imported = AuditEvent::new(last_login, name, None, AuditKind::AccountImported, None);
+        // The store fills in the existing account's state.
+        let refused = AuditEvent::new(last_login, name, None, AuditKind::AccountImportRefused, None);
+        if self.store.insert_user_audited_if_absent(name, user, imported, refused)? {
             Ok(ImportOutcome::Imported)
         } else {
             Ok(ImportOutcome::AlreadyExists)
@@ -884,7 +888,8 @@ mod tests {
         assert_eq!(e.import_md5_hash("alice", &md5_hex("other"), 200).unwrap(), ImportOutcome::AlreadyExists);
         assert_eq!(e.state_of("alice").unwrap(), Some(State::Migrated));
         assert!(SIM_FAST.verify(PW, &hash(&e, "alice")));
-        assert_eq!(e.store.audit_count().unwrap(), events_before);
+        assert_eq!(e.store.audit_count().unwrap(), events_before + 1);
+        assert_eq!(events(&e)[events_before], ev(200, "alice", None, AuditKind::AccountImportRefused, Some(State::Migrated)));
     }
 
     // ---------- store failures (test-only store double) ----------
@@ -964,14 +969,17 @@ mod tests {
             fail_if(&self.fail_audit)?;
             self.inner.put_user_audited_if_unchanged(name, expected, new, event)
         }
-        fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
+        fn insert_user_audited_if_absent(
+            &self,
+            name: &str,
+            user: UserRecord,
+            imported: AuditEvent,
+            refused: AuditEvent,
+        ) -> Result<bool, StoreError> {
             fail_if(&self.fail_writes)?;
-            // Like the real stores: an existing name returns before the audit write is attempted.
-            if self.inner.get_user(name)?.is_some() {
-                return Ok(false);
-            }
+            // Both answers write an audit event (imported or refused), so both fail with it.
             fail_if(&self.fail_audit)?;
-            self.inner.insert_user_audited_if_absent(name, user, event)
+            self.inner.insert_user_audited_if_absent(name, user, imported, refused)
         }
         fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
             fail_if(&self.fail_batch)?;
@@ -1210,9 +1218,9 @@ mod tests {
         assert_eq!(e.store.audit_count().unwrap(), n);
     }
 
-    /// A new account's import is audited; a refused re-import changes nothing and writes no event.
+    /// A new account's import is audited; a refused re-import changes nothing and writes one refusal event.
     #[test]
-    fn audit_import_writes_one_event_and_a_refusal_writes_none() {
+    fn audit_import_writes_one_event_and_a_refusal_writes_one() {
         let mut e = engine_with(DormantStrategy::Wrap, &[]);
         e.import_md5_hash("alice", &md5_hex(PW), 7).unwrap();
         e.login("alice", PW, IP, 100).unwrap();
@@ -1222,9 +1230,10 @@ mod tests {
             [
                 ev(7, "alice", None, AuditKind::AccountImported, None),
                 ev(100, "alice", Some(IP), AuditKind::LoginMigrated, Some(State::Md5)),
+                ev(200, "alice", None, AuditKind::AccountImportRefused, Some(State::Migrated)),
             ]
         );
-        assert_eq!(e.store.audit_count().unwrap(), 2);
+        assert_eq!(e.store.audit_count().unwrap(), 3);
     }
 
     #[test]
@@ -1346,6 +1355,7 @@ mod tests {
         e.login("frank", CANARY, IP, DEADLINE).unwrap(); // lazy expiry
         e.login("frank", CANARY, IP, DEADLINE + 1).unwrap(); // already expired
         e.expire_dormant(DEADLINE).unwrap(); // erin
+        e.import_md5_hash("erin", &md5_hex(CANARY), 0).unwrap(); // import refused
         collect(&e, &mut hashes);
 
         let mut forbidden: Vec<String> = [CANARY, WRONG, RESET].iter().flat_map(|p| [p.to_string(), md5_hex(p)]).collect();
@@ -1367,8 +1377,9 @@ mod tests {
                 }
             }
         }
-        // The scenario reaches every kind, so every kind was checked.
-        for kind in AuditKind::ALL {
+        // The scenario reaches every kind, so every kind was checked. LoginRehashed is written by login only from
+        // Step 3D checkpoint 3; this exemption goes away there, when the scenario adds a rehashing login.
+        for kind in AuditKind::ALL.into_iter().filter(|k| *k != AuditKind::LoginRehashed) {
             assert!(all.iter().any(|ev| ev.kind() == kind), "{kind:?} not reached");
         }
     }
@@ -1499,7 +1510,7 @@ mod tests {
         let before = snapshot(&e, "alice");
         let events_before = e.store.inner.audit_count().unwrap();
         e.store.fail_audit.set(true);
-        assert_eq!(e.import_md5_hash("alice", &md5_hex("x"), 200), Ok(ImportOutcome::AlreadyExists));
+        assert_eq!(e.import_md5_hash("alice", &md5_hex("x"), 200), Err(StoreError::Unavailable));
         e.store.fail_audit.set(false);
         assert_eq!(snapshot(&e, "alice"), before);
         assert_eq!(e.store.inner.audit_count().unwrap(), events_before);

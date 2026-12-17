@@ -5,16 +5,19 @@
 
 use crate::policy::State;
 use crate::store::{AuditEvent, AuditKind, AuditRecord, Store, StoreError, UserRecord};
-use rusqlite::{ffi, params, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{ffi, params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The schema version this code creates and understands (stored in `PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// The first schema version (users table only), which this code upgrades to `SCHEMA_VERSION`.
 const SCHEMA_VERSION_1: i64 = 1;
+
+/// Version 2 has the audit table with 11 kinds; this code rebuilds it for the 13 kinds of version 3.
+const SCHEMA_VERSION_2: i64 = 2;
 
 /// How long a connection waits for another connection's lock before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -37,12 +40,11 @@ CREATE TABLE users (
 CREATE INDEX users_by_state ON users (state);
 ";
 
-/// Version 2 adds the audit table. The triggers make it append-only for ordinary SQL; anyone with write
-/// access to the file can still drop them, so they guard against mistakes, not a hostile administrator.
-/// `audit_no_replace` exists because `INSERT OR REPLACE` on an existing id deletes the old row without
-/// firing DELETE triggers.
-const CREATE_AUDIT: &str = "
-CREATE TABLE audit (
+/// The audit table's columns and constraints (schema v3), shared by `CREATE_AUDIT_TABLE` and the v2 -> v3
+/// rebuild so the two can never differ. A macro, so `concat!` can join it into constant SQL at compile time.
+macro_rules! audit_columns {
+    () => {
+        "(
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     ts            INTEGER NOT NULL CHECK (ts >= 0),
     username      TEXT    NOT NULL CHECK (length(CAST(username AS BLOB)) <= 128),
@@ -50,9 +52,21 @@ CREATE TABLE audit (
     kind          TEXT    NOT NULL CHECK (kind IN ('login_succeeded', 'login_migrated', 'login_bad_password',
                       'login_unknown_user', 'login_blocked_account_throttle', 'login_blocked_ip_throttle',
                       'login_blocked_expired', 'password_reset', 'dormant_expired', 'dormant_wrapped',
-                      'account_imported')),
+                      'account_imported', 'login_rehashed', 'account_import_refused')),
     state_at_time TEXT             CHECK (state_at_time IS NULL OR state_at_time IN ('md5', 'wrapped', 'migrated', 'expired'))
 ) STRICT;
+"
+    };
+}
+
+/// The audit table (added in version 2; version 3 adds two kinds to its CHECK).
+const CREATE_AUDIT_TABLE: &str = concat!("CREATE TABLE audit ", audit_columns!());
+
+/// The audit table's indexes and triggers. The triggers make it append-only for ordinary SQL; anyone with write
+/// access to the file can still drop them, so they guard against mistakes, not a hostile administrator.
+/// `audit_no_replace` exists because `INSERT OR REPLACE` on an existing id deletes the old row without firing
+/// DELETE triggers.
+const CREATE_AUDIT_INDEXES_AND_TRIGGERS: &str = "
 CREATE INDEX audit_by_ip_ts       ON audit (ip, ts);
 CREATE INDEX audit_by_username_ts ON audit (username, ts);
 CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
@@ -63,6 +77,33 @@ CREATE TRIGGER audit_no_replace BEFORE INSERT ON audit
     WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM audit WHERE id = NEW.id)
     BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 ";
+
+/// The AUTOINCREMENT counter of the audit table (no row if no event was ever inserted).
+const SELECT_AUDIT_SEQ: &str = "SELECT seq FROM sqlite_sequence WHERE name = 'audit'";
+
+/// v2 -> v3, part 1: SQLite cannot change a CHECK, so the table is rebuilt. The triggers go first (they would
+/// otherwise be dropped with the table anyway), every row is copied with its id, in id order, and the new
+/// table takes the old one's name. Dropping the old table also drops its two indexes.
+const REBUILD_AUDIT_V2_TO_V3: &str = concat!(
+    "DROP TRIGGER audit_no_update;
+DROP TRIGGER audit_no_delete;
+DROP TRIGGER audit_no_replace;
+CREATE TABLE audit_v3 ",
+    audit_columns!(),
+    "INSERT INTO audit_v3 (id, ts, username, ip, kind, state_at_time)
+    SELECT id, ts, username, ip, kind, state_at_time FROM audit ORDER BY id;
+DROP TABLE audit;
+ALTER TABLE audit_v3 RENAME TO audit;
+"
+);
+
+/// v2 -> v3, part 2: the AUTOINCREMENT counter continues from the old table's, even if it was above the
+/// highest id, so no id is ever reused. Update first; insert only if there was no row to update.
+const CARRY_AUDIT_SEQ_UPDATE: &str = "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'audit'";
+const CARRY_AUDIT_SEQ_INSERT: &str = "INSERT INTO sqlite_sequence (name, seq) VALUES ('audit', ?1)";
+
+/// The state of an existing account, read inside the import transaction for its refusal event.
+const SELECT_STATE: &str = "SELECT state FROM users WHERE name = ?1";
 
 const INSERT_AUDIT: &str = "INSERT INTO audit (ts, username, ip, kind, state_at_time) VALUES (?1, ?2, ?3, ?4, ?5)";
 
@@ -91,7 +132,7 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Creates or opens the database at `path`, a plain file path (URI names are not interpreted).
     ///
-    /// Applies the PRAGMAs, creates the schema in a new file, upgrades a version 1 file to version 2, and refuses
+    /// Applies the PRAGMAs, creates the schema in a new file, upgrades a version 1 or 2 file to version 3, and refuses
     /// a file whose schema version is unknown (`Corrupt`). An empty path or `:memory:` is refused (`Unavailable`) before any file is created.
     /// On Unix, a newly created file is readable and writable by its owner only.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -220,7 +261,13 @@ impl Store for SqliteStore {
         Ok(true)
     }
 
-    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
+    fn insert_user_audited_if_absent(
+        &self,
+        name: &str,
+        user: UserRecord,
+        imported: AuditEvent,
+        refused: AuditEvent,
+    ) -> Result<bool, StoreError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(to_store_error)?;
         let inserted = {
@@ -236,10 +283,14 @@ impl Store for SqliteStore {
             .map_err(to_store_error)?
         };
         if inserted != 1 {
-            // The name exists: dropping `tx` rolls back, and no event is stored.
+            // The name exists: the row is left alone, and the refusal is audited with its current state in this
+            // same transaction. On any error, dropping `tx` rolls back.
+            let state: String = tx.query_row(SELECT_STATE, params![name], |row| row.get(0)).map_err(to_store_error)?;
+            insert_audit(&tx, &refused.with_state_at_time(state_from_text(&state)?))?;
+            tx.commit().map_err(to_store_error)?;
             return Ok(false);
         }
-        insert_audit(&tx, &event)?;
+        insert_audit(&tx, &imported)?;
         tx.commit().map_err(to_store_error)?;
         Ok(true)
     }
@@ -296,26 +347,45 @@ fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
     Err(StoreError::Unavailable)
 }
 
-/// Creates the schema in a new database, upgrades a version 1 database, or checks the version of an existing one.
-/// Runs inside an IMMEDIATE transaction, so two processes opening a new file at once cannot both create it, and a
-/// failed upgrade rolls back completely (the file stays at version 1, its users untouched).
+/// Creates the schema in a new database, upgrades a version 1 or 2 database, or checks the version of an existing
+/// one. Runs inside an IMMEDIATE transaction, so two processes opening a new file at once cannot both create it,
+/// and a failed upgrade rolls back completely (the file keeps its old version, its users and audit rows untouched).
 fn ensure_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(to_store_error)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(to_store_error)?;
     match version {
         0 => {
             tx.execute_batch(CREATE_SCHEMA).map_err(to_store_error)?;
-            tx.execute_batch(CREATE_AUDIT).map_err(to_store_error)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(to_store_error)?;
+            create_audit(&tx)?;
         }
-        SCHEMA_VERSION_1 => {
-            tx.execute_batch(CREATE_AUDIT).map_err(to_store_error)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(to_store_error)?;
-        }
-        SCHEMA_VERSION => {}
+        SCHEMA_VERSION_1 => create_audit(&tx)?,
+        SCHEMA_VERSION_2 => upgrade_audit_v2_to_v3(&tx)?,
+        SCHEMA_VERSION => return tx.commit().map_err(to_store_error),
         _ => return Err(StoreError::Corrupt),
     }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(to_store_error)?;
+    // Until this commit nothing is visible: on any error above, dropping `tx` rolls every statement back and the
+    // file keeps its old version.
     tx.commit().map_err(to_store_error)
+}
+
+/// Creates the v3 audit table with its indexes and triggers.
+fn create_audit(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(CREATE_AUDIT_TABLE).map_err(to_store_error)?;
+    tx.execute_batch(CREATE_AUDIT_INDEXES_AND_TRIGGERS).map_err(to_store_error)
+}
+
+/// Rebuilds a v2 audit table as v3, keeping every row with its id and the AUTOINCREMENT counter. Runs inside
+/// `ensure_schema`'s IMMEDIATE transaction.
+fn upgrade_audit_v2_to_v3(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let old_seq: Option<i64> = tx.query_row(SELECT_AUDIT_SEQ, [], |row| row.get(0)).optional().map_err(to_store_error)?;
+    tx.execute_batch(REBUILD_AUDIT_V2_TO_V3).map_err(to_store_error)?;
+    if let Some(seq) = old_seq {
+        if tx.execute(CARRY_AUDIT_SEQ_UPDATE, params![seq]).map_err(to_store_error)? == 0 {
+            tx.execute(CARRY_AUDIT_SEQ_INSERT, params![seq]).map_err(to_store_error)?;
+        }
+    }
+    tx.execute_batch(CREATE_AUDIT_INDEXES_AND_TRIGGERS).map_err(to_store_error)
 }
 
 /// Writes one record (insert or replace). Values that cannot be stored fail before any SQL runs.
@@ -1031,16 +1101,16 @@ PRAGMA user_version = 1;
     }
 
     #[test]
-    fn new_file_is_schema_version_2() {
-        let db = TempDb::new("v2");
+    fn new_file_is_schema_version_3() {
+        let db = TempDb::new("v3");
         drop(db.open());
-        assert_eq!(user_version(&db), 2);
+        assert_eq!(user_version(&db), 3);
         assert_eq!(audit_objects(&db, "table"), ["audit"]);
         assert_eq!(audit_objects(&db, "index"), ["audit_by_ip_ts", "audit_by_username_ts"]);
         assert_eq!(audit_objects(&db, "trigger"), ["audit_no_delete", "audit_no_replace", "audit_no_update"]);
         // Opening again changes nothing.
         let s = db.open();
-        assert_eq!(user_version(&db), 2);
+        assert_eq!(user_version(&db), 3);
         assert_eq!(s.audit_count().unwrap(), 0);
     }
 
@@ -1050,7 +1120,7 @@ PRAGMA user_version = 1;
         make_v1_file(&db);
         assert_eq!(user_version(&db), 1);
         let s = db.open();
-        assert_eq!(user_version(&db), 2);
+        assert_eq!(user_version(&db), 3);
         assert_eq!(audit_objects(&db, "trigger").len(), 3);
         assert_eq!(get(&s, "alice"), Some(("5f4dcc3b5aa765d61d8327deb882cf99".to_string(), State::Md5, 2, 50, 10)));
         assert_eq!(get(&s, "bob"), Some(("$argon2id$x".to_string(), State::Migrated, 0, 0, 20)));
@@ -1390,5 +1460,280 @@ PRAGMA user_version = 1;
         let (scanned, saw_name) = scan("after close");
         assert!(scanned >= 1);
         assert!(saw_name, "the username was not found, so the scan is not seeing stored text");
+    }
+
+    // ---------- Step 3D checkpoint 2: schema v3 and the v2 -> v3 upgrade ----------
+    /// The exact v2 schema as tag v0.0.7-concurrency created it (users, then the 11-kind audit table).
+    const V2_SCHEMA: &str = "
+CREATE TABLE users (
+    name         TEXT    NOT NULL PRIMARY KEY,
+    hash         TEXT    NOT NULL,
+    state        TEXT    NOT NULL CHECK (state IN ('md5', 'wrapped', 'migrated', 'expired')),
+    failures     INTEGER NOT NULL CHECK (failures >= 0 AND failures <= 4294967295),
+    next_allowed INTEGER NOT NULL CHECK (next_allowed >= 0),
+    last_login   INTEGER NOT NULL CHECK (last_login >= 0)
+) STRICT;
+CREATE INDEX users_by_state ON users (state);
+CREATE TABLE audit (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            INTEGER NOT NULL CHECK (ts >= 0),
+    username      TEXT    NOT NULL CHECK (length(CAST(username AS BLOB)) <= 128),
+    ip            TEXT             CHECK (ip IS NULL OR length(CAST(ip AS BLOB)) <= 64),
+    kind          TEXT    NOT NULL CHECK (kind IN ('login_succeeded', 'login_migrated', 'login_bad_password',
+                      'login_unknown_user', 'login_blocked_account_throttle', 'login_blocked_ip_throttle',
+                      'login_blocked_expired', 'password_reset', 'dormant_expired', 'dormant_wrapped',
+                      'account_imported')),
+    state_at_time TEXT             CHECK (state_at_time IS NULL OR state_at_time IN ('md5', 'wrapped', 'migrated', 'expired'))
+) STRICT;
+CREATE INDEX audit_by_ip_ts       ON audit (ip, ts);
+CREATE INDEX audit_by_username_ts ON audit (username, ts);
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+CREATE TRIGGER audit_no_replace BEFORE INSERT ON audit
+    WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM audit WHERE id = NEW.id)
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+PRAGMA user_version = 2;
+";
+
+    /// (id, ts, username, ip, kind, state_at_time), as stored.
+    type RawRow = (i64, i64, String, Option<String>, String, Option<String>);
+
+    fn raw_audit_rows(db: &TempDb) -> Vec<RawRow> {
+        let raw = db.raw();
+        let mut stmt = raw.prepare("SELECT id, ts, username, ip, kind, state_at_time FROM audit ORDER BY id").unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    fn raw_users(db: &TempDb) -> Vec<(String, String, String, i64, i64, i64)> {
+        let raw = db.raw();
+        let mut stmt = raw.prepare("SELECT name, hash, state, failures, next_allowed, last_login FROM users ORDER BY name").unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    fn audit_seq(db: &TempDb) -> Option<i64> {
+        db.raw().query_row("SELECT seq FROM sqlite_sequence WHERE name = 'audit'", [], |r| r.get(0)).optional().unwrap()
+    }
+
+    fn table_exists(db: &TempDb, name: &str) -> bool {
+        let n: i64 = db.raw().query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", params![name], |r| r.get(0)).unwrap();
+        n == 1
+    }
+
+    const OLD_SEQ: i64 = 40;
+
+    /// A v2 file with real data: one user in each state (alice MD5, bob migrated, carol wrapped, dave expired,
+    /// all with password PW), one audit row of each of the 11 v2 kinds (ids 1 to 11), and the AUTOINCREMENT
+    /// counter at 40, above the highest id. `schema` is `V2_SCHEMA` or a variant of it.
+    fn make_v2_file_with(db: &TempDb, schema: &str) {
+        let raw = db.raw();
+        raw.execute_batch(schema).unwrap();
+        let users = [
+            ("alice", md5_hex(PW), "md5"),
+            ("bob", SIM_FAST.hash(PW).unwrap(), "migrated"),
+            ("carol", SIM_FAST.hash(&md5_hex(PW)).unwrap(), "wrapped"),
+            ("dave", String::new(), "expired"),
+        ];
+        for (name, hash, state) in &users {
+            raw.execute("INSERT INTO users VALUES (?1, ?2, ?3, 0, 0, 5)", params![name, hash, state]).unwrap();
+        }
+        let states = [None, Some("md5"), Some("wrapped"), Some("migrated"), Some("expired")];
+        for (i, kind) in AuditKind::ALL[..11].iter().enumerate() {
+            let ip = (i % 2 == 0).then(|| format!("10.9.0.{i}"));
+            raw.execute(
+                "INSERT INTO audit (ts, username, ip, kind, state_at_time) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![100 + i as i64, format!("user{i}"), ip, kind.as_text(), states[i % 5]],
+            )
+            .unwrap();
+        }
+        raw.execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'audit'", params![OLD_SEQ]).unwrap();
+    }
+
+    fn make_v2_file(db: &TempDb) {
+        make_v2_file_with(db, V2_SCHEMA);
+    }
+
+    /// Asserts the file is exactly the v2 file `make_v2_file_with` left: version, rows, ids, counter, triggers.
+    fn assert_still_v2(db: &TempDb, users: &[(String, String, String, i64, i64, i64)], rows: &[RawRow]) {
+        assert_eq!(user_version(db), 2);
+        assert_eq!(raw_users(db), users);
+        assert_eq!(raw_audit_rows(db), rows);
+        assert_eq!(audit_seq(db), Some(OLD_SEQ));
+        assert_eq!(audit_objects(db, "trigger"), ["audit_no_delete", "audit_no_replace", "audit_no_update"]);
+        assert!(!table_exists(db, "audit_v3"));
+    }
+
+    #[test]
+    fn version_2_file_upgrades_keeping_every_row_id_and_the_counter() {
+        let db = TempDb::new("v2-upgrade");
+        make_v2_file(&db);
+        let (users, rows) = (raw_users(&db), raw_audit_rows(&db));
+        assert_eq!(rows.len(), 11);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), (1..=11).collect::<Vec<_>>());
+        let s = db.open();
+        assert_eq!(user_version(&db), 3);
+        assert_eq!(raw_users(&db), users);
+        assert_eq!(raw_audit_rows(&db), rows);
+        assert_eq!(audit_seq(&db), Some(OLD_SEQ));
+        assert!(!table_exists(&db, "audit_v3"));
+        assert_eq!(audit_objects(&db, "index"), ["audit_by_ip_ts", "audit_by_username_ts"]);
+        assert_eq!(audit_objects(&db, "trigger"), ["audit_no_delete", "audit_no_replace", "audit_no_update"]);
+        // Read back through the store, every row decodes; the next id continues from the old counter.
+        assert_eq!(all_audit(&s).len(), 11);
+        s.append_audit(ev(500, "next", None, AuditKind::LoginRehashed, Some(State::Migrated))).unwrap();
+        assert_eq!(all_audit(&s).last().map(|r| r.id), Some(OLD_SEQ as u64 + 1));
+        // Opening again is a no-op.
+        drop(s);
+        let after = raw_audit_rows(&db);
+        drop(db.open());
+        assert_eq!((user_version(&db), raw_audit_rows(&db)), (3, after));
+    }
+
+    #[test]
+    fn upgraded_file_is_still_append_only_and_takes_the_new_kinds() {
+        let db = TempDb::new("v2-upgrade-triggers");
+        make_v2_file(&db);
+        let rows = raw_audit_rows(&db);
+        let s = db.open();
+        let raw = db.raw();
+        assert!(raw.execute("UPDATE audit SET username = 'x' WHERE id = 1", []).is_err());
+        assert!(raw.execute("DELETE FROM audit WHERE id = 2", []).is_err());
+        assert!(raw
+            .execute("INSERT OR REPLACE INTO audit (id, ts, username, kind) VALUES (3, 0, 'x', 'login_unknown_user')", [])
+            .is_err());
+        assert!(raw.execute("INSERT INTO audit (ts, username, kind) VALUES (0, 'u', 'login_hacked')", []).is_err());
+        for kind in ["login_rehashed", "account_import_refused"] {
+            raw.execute("INSERT INTO audit (ts, username, kind) VALUES (0, 'u', ?1)", params![kind]).unwrap();
+        }
+        assert_eq!(s.audit_count().unwrap(), 13);
+        assert_eq!(raw_audit_rows(&db)[..11], rows[..]);
+    }
+
+    #[test]
+    fn failed_v2_upgrade_at_the_start_leaves_version_2() {
+        let db = TempDb::new("v2-bad-early");
+        make_v2_file(&db);
+        db.raw().execute_batch("CREATE TABLE audit_v3 (x INTEGER);").unwrap(); // CREATE TABLE audit_v3 fails
+        let (users, rows) = (raw_users(&db), raw_audit_rows(&db));
+        assert!(matches!(SqliteStore::open(&db.path), Err(StoreError::Corrupt)));
+        db.raw().execute_batch("DROP TABLE audit_v3;").unwrap();
+        assert_still_v2(&db, &users, &rows);
+    }
+
+    /// The upgrade fails only after the old table was dropped and the new one renamed (recreating the second
+    /// index clashes with a stray table of that name): everything is still rolled back.
+    #[test]
+    fn failed_v2_upgrade_after_the_drop_and_rename_leaves_version_2() {
+        let db = TempDb::new("v2-bad-late");
+        let schema = V2_SCHEMA.replace(
+            "CREATE INDEX audit_by_username_ts ON audit (username, ts);",
+            "CREATE TABLE audit_by_username_ts (x INTEGER);",
+        );
+        assert_ne!(schema, V2_SCHEMA);
+        make_v2_file_with(&db, &schema);
+        let (users, rows) = (raw_users(&db), raw_audit_rows(&db));
+        assert!(matches!(SqliteStore::open(&db.path), Err(StoreError::Corrupt)));
+        assert_still_v2(&db, &users, &rows);
+        assert_eq!(audit_objects(&db, "index"), ["audit_by_ip_ts"]);
+    }
+
+    /// A v2 row that breaks a CHECK (written with checks off) makes the copy fail: rolled back, still v2.
+    #[test]
+    fn failed_v2_upgrade_on_a_bad_row_leaves_version_2() {
+        let db = TempDb::new("v2-bad-row");
+        make_v2_file(&db);
+        let raw = db.raw();
+        raw.pragma_update(None, "ignore_check_constraints", true).unwrap();
+        raw.execute("INSERT INTO audit (ts, username, kind) VALUES (1, 'u', 'login_hacked')", []).unwrap();
+        raw.execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'audit'", params![OLD_SEQ]).unwrap();
+        drop(raw);
+        let (users, rows) = (raw_users(&db), raw_audit_rows(&db));
+        assert_eq!(rows.len(), 12);
+        assert!(matches!(SqliteStore::open(&db.path), Err(StoreError::Corrupt)));
+        assert_still_v2(&db, &users, &rows);
+    }
+
+    #[test]
+    fn versions_4_and_99_are_refused_and_left_alone() {
+        for version in [4, 99] {
+            let db = TempDb::new("future-version");
+            drop(db.open());
+            db.raw().pragma_update(None, "user_version", version).unwrap();
+            assert!(matches!(SqliteStore::open(&db.path), Err(StoreError::Corrupt)), "{version}");
+            assert_eq!(user_version(&db), version);
+        }
+    }
+
+    /// Writes one event of each of the 13 kinds and reads them back unchanged.
+    fn assert_all_13_kinds_round_trip(s: &SqliteStore) {
+        assert_eq!(AuditKind::ALL.len(), 13);
+        let before = s.audit_count().unwrap();
+        let written: Vec<AuditEvent> = AuditKind::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| ev(1_000 + i as u64, &format!("k{i}"), Some(IP), *kind, Some(State::Migrated)))
+            .collect();
+        for event in &written {
+            s.append_audit(event.clone()).unwrap();
+        }
+        let read: Vec<AuditEvent> = s.recent_audit(13).unwrap().into_iter().map(|r| r.event).collect();
+        assert_eq!(read, written);
+        assert_eq!(s.audit_count().unwrap(), before + 13);
+    }
+
+    #[test]
+    fn every_kind_round_trips_on_new_v1_upgraded_and_v2_upgraded_files() {
+        let fresh = TempDb::new("kinds-fresh");
+        assert_all_13_kinds_round_trip(&fresh.open());
+        assert_eq!(user_version(&fresh), 3);
+        let v1 = TempDb::new("kinds-v1");
+        make_v1_file(&v1);
+        assert_all_13_kinds_round_trip(&v1.open());
+        assert_eq!(user_version(&v1), 3);
+        let v2 = TempDb::new("kinds-v2");
+        make_v2_file(&v2);
+        assert_all_13_kinds_round_trip(&v2.open());
+        // All three now have the same audit schema text.
+        let sql = |db: &TempDb| -> String {
+            db.raw().query_row("SELECT sql FROM sqlite_master WHERE name = 'audit'", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(sql(&fresh), sql(&v1));
+        // The rename makes SQLite store the v2-upgraded table's name quoted; otherwise the text is identical.
+        assert_eq!(sql(&v1), sql(&v2).replace("\"audit\"", "audit"));
+    }
+
+    /// The engine path: a v2 file is opened by SqliteStore::open, then used for a login and two imports. The
+    /// new events continue the ids from the old counter, and the old rows are untouched.
+    #[test]
+    fn engine_uses_an_upgraded_v2_file_and_ids_continue_from_the_old_counter() {
+        let db = TempDb::new("v2-engine");
+        make_v2_file(&db);
+        let rows = raw_audit_rows(&db);
+        let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 1_000_000), SqliteStore::open(&db.path).unwrap());
+        assert_eq!(e.login("alice", PW, IP, 200).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::Md5 });
+        assert_eq!(e.login("carol", PW, IP, 201).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::WrappedMd5 });
+        assert_eq!(e.login("bob", PW, IP, 202).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+        assert_eq!(e.import_md5_hash("erin", &md5_hex(PW), 203).unwrap(), crate::auth::ImportOutcome::Imported);
+        assert_eq!(e.import_md5_hash("dave", &md5_hex(PW), 204).unwrap(), crate::auth::ImportOutcome::AlreadyExists);
+        drop(e);
+        assert_eq!(raw_audit_rows(&db)[..11], rows[..]);
+        let s = db.open();
+        let tail: Vec<(u64, AuditKind, Option<State>)> =
+            all_audit(&s)[11..].iter().map(|r| (r.id, r.event.kind(), r.event.state_at_time())).collect();
+        let seq = OLD_SEQ as u64;
+        assert_eq!(
+            tail,
+            [
+                (seq + 1, AuditKind::LoginMigrated, Some(State::Md5)),
+                (seq + 2, AuditKind::LoginMigrated, Some(State::WrappedMd5)),
+                (seq + 3, AuditKind::LoginSucceeded, Some(State::Migrated)),
+                (seq + 4, AuditKind::AccountImported, None),
+                (seq + 5, AuditKind::AccountImportRefused, Some(State::Expired)),
+            ]
+        );
+        assert_eq!(get(&s, "dave").map(|u| u.1), Some(State::Expired));
     }
 }

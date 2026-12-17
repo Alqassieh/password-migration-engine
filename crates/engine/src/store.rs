@@ -68,13 +68,19 @@ pub enum AuditKind {
     DormantExpired,
     /// The wrap batch job wrapped an MD5 hash as Argon2id(MD5).
     DormantWrapped,
-    /// A legacy MD5 hash was imported (or replaced an existing account).
+    /// A legacy MD5 hash was imported as a new account.
     AccountImported,
+    /// A correct login on a migrated account whose hash was made with other parameters than the policy's
+    /// rehashed it at the policy's parameters. (Schema v3; written from Step 3D checkpoint 3.)
+    LoginRehashed,
+    /// An import was refused because the name already exists. `state_at_time` is the existing account's state;
+    /// the account is not changed. (Schema v3.)
+    AccountImportRefused,
 }
 
 impl AuditKind {
     /// Every kind, in declaration order.
-    pub const ALL: [AuditKind; 11] = [
+    pub const ALL: [AuditKind; 13] = [
         AuditKind::LoginSucceeded,
         AuditKind::LoginMigrated,
         AuditKind::LoginBadPassword,
@@ -86,6 +92,8 @@ impl AuditKind {
         AuditKind::DormantExpired,
         AuditKind::DormantWrapped,
         AuditKind::AccountImported,
+        AuditKind::LoginRehashed,
+        AuditKind::AccountImportRefused,
     ];
 
     /// The stored spelling of each kind. An explicit mapping, so renaming a variant can never change stored data.
@@ -102,6 +110,8 @@ impl AuditKind {
             AuditKind::DormantExpired => "dormant_expired",
             AuditKind::DormantWrapped => "dormant_wrapped",
             AuditKind::AccountImported => "account_imported",
+            AuditKind::LoginRehashed => "login_rehashed",
+            AuditKind::AccountImportRefused => "account_import_refused",
         }
     }
 
@@ -158,6 +168,12 @@ impl AuditEvent {
 
     pub fn state_at_time(&self) -> Option<State> {
         self.state_at_time
+    }
+
+    /// The same event with `state_at_time` set: for a store that learns the state inside its own transaction.
+    pub(crate) fn with_state_at_time(mut self, state: State) -> Self {
+        self.state_at_time = Some(state);
+        self
     }
 }
 
@@ -219,10 +235,19 @@ pub trait Store {
         event: AuditEvent,
     ) -> Result<bool, StoreError>;
 
-    /// Inserts the record only if no account has this name, and appends `event` in the same atomic step.
+    /// Inserts the record only if no account has this name, and appends `imported` in the same atomic step.
     ///
-    /// `Ok(true)`: both were written. `Ok(false)`: the name exists; nothing was written and no event was stored.
-    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError>;
+    /// `Ok(true)`: the record and `imported` were written. `Ok(false)`: the name exists; the account was not
+    /// changed, and `refused` was appended with `state_at_time` set to the existing account's state, in the same
+    /// atomic step as the existence check. If that event cannot be stored, the result is `Err` and nothing was
+    /// written.
+    fn insert_user_audited_if_absent(
+        &self,
+        name: &str,
+        user: UserRecord,
+        imported: AuditEvent,
+        refused: AuditEvent,
+    ) -> Result<bool, StoreError>;
 
     /// Writes every record and appends every event, all-or-nothing: on error, no record and no event is written.
     fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError>;
@@ -323,13 +348,20 @@ impl Store for MemoryStore {
         Ok(true)
     }
 
-    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
+    fn insert_user_audited_if_absent(
+        &self,
+        name: &str,
+        user: UserRecord,
+        imported: AuditEvent,
+        refused: AuditEvent,
+    ) -> Result<bool, StoreError> {
         let mut inner = self.lock()?;
-        if inner.users.contains_key(name) {
+        if let Some(existing) = inner.users.get(name).map(|u| u.state) {
+            inner.append(refused.with_state_at_time(existing));
             return Ok(false);
         }
         inner.users.insert(name.to_string(), user);
-        inner.append(event);
+        inner.append(imported);
         Ok(true)
     }
 
@@ -393,8 +425,14 @@ impl<S: Store + ?Sized> Store for &S {
     ) -> Result<bool, StoreError> {
         (**self).put_user_audited_if_unchanged(name, expected, new, event)
     }
-    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
-        (**self).insert_user_audited_if_absent(name, user, event)
+    fn insert_user_audited_if_absent(
+        &self,
+        name: &str,
+        user: UserRecord,
+        imported: AuditEvent,
+        refused: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        (**self).insert_user_audited_if_absent(name, user, imported, refused)
     }
     fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
         (**self).put_users_audited(batch, events)

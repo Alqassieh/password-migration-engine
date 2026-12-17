@@ -140,8 +140,14 @@ impl<S: Store> Store for GapStore<S> {
     ) -> Result<bool, StoreError> {
         self.inner.put_user_audited_if_unchanged(name, expected, new, event)
     }
-    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
-        self.inner.insert_user_audited_if_absent(name, user, event)
+    fn insert_user_audited_if_absent(
+        &self,
+        name: &str,
+        user: UserRecord,
+        imported: AuditEvent,
+        refused: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        self.inner.insert_user_audited_if_absent(name, user, imported, refused)
     }
     fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
         self.inner.put_users_audited(batch, events)
@@ -628,8 +634,14 @@ impl Store for SlowStore {
     ) -> Result<bool, StoreError> {
         self.inner.put_user_audited_if_unchanged(name, expected, new, event)
     }
-    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
-        self.inner.insert_user_audited_if_absent(name, user, event)
+    fn insert_user_audited_if_absent(
+        &self,
+        name: &str,
+        user: UserRecord,
+        imported: AuditEvent,
+        refused: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        self.inner.insert_user_audited_if_absent(name, user, imported, refused)
     }
     fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
         self.inner.put_users_audited(batch, events)
@@ -681,7 +693,8 @@ fn import_refuses_to_overwrite_an_account_in_any_state<S: Store>(store: S) {
         let events_before = e.store().audit_count().unwrap();
         assert_eq!(e.import_md5_hash(name, &md5_hex("other"), 5).unwrap(), ImportOutcome::AlreadyExists, "{name}");
         assert!(record(e.store(), name) == before, "{name} was changed");
-        assert_eq!(e.store().audit_count().unwrap(), events_before, "{name}");
+        assert_eq!(e.store().audit_count().unwrap(), events_before + 1, "{name}");
+        assert_eq!(events(e.store()).last(), Some(&ev(5, name, None, AuditKind::AccountImportRefused, Some(state))), "{name}");
     }
 }
 
@@ -719,7 +732,8 @@ fn assert_parallel_imports_create_once<X: Store + Send, C: Store>(engines: Vec<E
     let refused = results.iter().filter(|r| **r == Ok(ImportOutcome::AlreadyExists)).count();
     assert_eq!((imported, refused), (1, THREADS - 1), "{results:?}");
     assert_eq!(count_for(check, "newbie", AuditKind::AccountImported), 1);
-    assert_eq!(check.audit_count().unwrap(), 1);
+    assert_eq!(check.audit_count().unwrap(), 8);
+    assert_eq!(count_for(check, "newbie", AuditKind::AccountImportRefused), 7);
     // The stored hash and timestamp are those of the one import that won.
     let winner = results.iter().position(|r| *r == Ok(ImportOutcome::Imported)).unwrap();
     let u = record(check, "newbie");
