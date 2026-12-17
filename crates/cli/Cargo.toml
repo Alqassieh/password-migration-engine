@@ -3,10 +3,5 @@ name = "password-migration"
 version = "0.1.0"
 edition = "2021"
 
-# Temporary: build the original source in place until its code has moved into the crates.
-[[bin]]
-name = "password-migration"
-path = "../../src/main.rs"
-
 [dependencies]
 engine = { path = "../engine" }
