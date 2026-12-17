@@ -21,7 +21,7 @@ const DEADLINE_DAY: u64 = 14; // migration window used by the simulation and the
 /// Resolves a data file relative to the project folder (where Cargo.toml lives), so the
 /// program finds its CSVs no matter which directory it is started from.
 fn data_path(file: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(file)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("workspace root").join(file)
 }
 
 // ---------- KDF Parameters ----------

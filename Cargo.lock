@@ -75,6 +75,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "md-5",
+ "rand",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -127,6 +136,7 @@ name = "password-migration"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "engine",
  "md-5",
  "rand",
 ]

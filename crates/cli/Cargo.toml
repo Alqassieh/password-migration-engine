@@ -1,0 +1,15 @@
+[package]
+name = "password-migration"
+version = "0.1.0"
+edition = "2021"
+
+# Temporary: build the original source in place until its code has moved into the crates.
+[[bin]]
+name = "password-migration"
+path = "../../src/main.rs"
+
+[dependencies]
+engine = { path = "../engine" }
+argon2 = "0.5"
+md-5 = "0.10"
+rand = "0.8"
