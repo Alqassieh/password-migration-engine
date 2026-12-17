@@ -1,14 +1,7 @@
 use crate::kdf::{backoff, ct_eq, md5_hex, preview};
 use crate::policy::{DormantStrategy, LoginOutcome, Policy, Scope, State};
+use crate::store::{MemoryStore, Store, UserRecord};
 use std::collections::BTreeMap;
-
-struct User {
-    hash: String,
-    state: State,
-    failures: u32,
-    next_allowed: u64,
-    last_login: u64,
-}
 
 struct IpRecord {
     failures: u32,
@@ -24,8 +17,8 @@ pub struct Counts {
     pub expired: usize,
 }
 
-pub struct Engine {
-    users: BTreeMap<String, User>,
+pub struct Engine<S: Store = MemoryStore> {
+    store: S,
     ips: BTreeMap<String, IpRecord>,
     policy: Policy,
 }
@@ -33,14 +26,21 @@ pub struct Engine {
 impl Engine {
     /// Initializes an empty password migration engine with the given policy.
     pub fn new(policy: Policy) -> Self {
-        Self { users: BTreeMap::new(), ips: BTreeMap::new(), policy }
+        Self::with_store(policy, MemoryStore::default())
+    }
+}
+
+impl<S: Store> Engine<S> {
+    /// Initializes an engine that keeps its user records in the given store.
+    pub fn with_store(policy: Policy, store: S) -> Self {
+        Self { store, ips: BTreeMap::new(), policy }
     }
 
     /// Loads an existing legacy MD5 hash into the database in the unmigrated `Md5` state.
     pub fn import_md5_hash(&mut self, name: &str, existing_md5_hash: &str, last_login: u64) {
-        self.users.insert(
-            name.to_string(),
-            User {
+        self.store.put_user(
+            name,
+            UserRecord {
                 hash: existing_md5_hash.to_lowercase(),
                 state: State::Md5,
                 failures: 0,
@@ -52,36 +52,32 @@ impl Engine {
 
     /// Returns the current migration state of a given user.
     pub fn state_of(&self, name: &str) -> Option<State> {
-        self.users.get(name).map(|u| u.state)
+        self.store.get_user(name).map(|u| u.state)
     }
 
-    /// Returns the stored hash of a given user (empty once expired), read-only.
-    pub fn hash_of(&self, name: &str) -> Option<&str> {
-        self.users.get(name).map(|u| u.hash.as_str())
+    /// Returns a copy of the stored hash of a given user (empty once expired).
+    pub fn hash_of(&self, name: &str) -> Option<String> {
+        self.store.get_user(name).map(|u| u.hash)
     }
 
     /// Returns the total number of accounts.
     pub fn user_count(&self) -> usize {
-        self.users.len()
+        self.store.user_count()
     }
 
     /// Lists the usernames currently in the given migration state, in sorted order.
     pub fn usernames_in_state(&self, state: State) -> Vec<String> {
-        self.users.iter().filter(|(_, u)| u.state == state).map(|(n, _)| n.clone()).collect()
+        self.store.names_in_state(state)
     }
 
     /// Counts how many accounts are currently in each migration state.
     pub fn counts(&self) -> Counts {
-        let mut c = Counts::default();
-        for u in self.users.values() {
-            match u.state {
-                State::Md5 => c.md5 += 1,
-                State::WrappedMd5 => c.wrapped += 1,
-                State::Migrated => c.migrated += 1,
-                State::Expired => c.expired += 1,
-            }
+        Counts {
+            md5: self.store.names_in_state(State::Md5).len(),
+            wrapped: self.store.names_in_state(State::WrappedMd5).len(),
+            migrated: self.store.names_in_state(State::Migrated).len(),
+            expired: self.store.names_in_state(State::Expired).len(),
         }
-        c
     }
 
     /// Tracks failed login attempts per IP address and applies backoff after free attempts.
@@ -118,16 +114,15 @@ impl Engine {
         }
 
         // Reject unknown usernames while still counting against the IP
-        if !self.users.contains_key(name) {
+        let Some(mut user) = self.store.get_user(name) else {
             let retry_at = self.record_ip_failure(ip, now).max(now);
             return LoginOutcome::InvalidCredentials { retry_at };
-        }
+        };
 
         let kdf = self.policy.kdf;
         let strategy = self.policy.strategy;
         let deadline = self.policy.migration_deadline;
         let cap = self.policy.max_delay_secs;
-        let user = self.users.get_mut(name).unwrap();
 
         // 2) Check per-account escalating delay
         if now < user.next_allowed {
@@ -138,6 +133,7 @@ impl Engine {
         if strategy == DormantStrategy::Expire && user.state == State::Md5 && now >= deadline {
             user.hash.clear();
             user.state = State::Expired;
+            self.store.put_user(name, user.clone());
         }
         if user.state == State::Expired {
             return LoginOutcome::PasswordResetRequired;
@@ -156,6 +152,7 @@ impl Engine {
             user.failures += 1;
             let acct_next = now + backoff(user.failures, cap);
             user.next_allowed = acct_next;
+            self.store.put_user(name, user);
             let ip_next = self.record_ip_failure(ip, now);
             return LoginOutcome::InvalidCredentials { retry_at: acct_next.max(ip_next) };
         }
@@ -170,20 +167,22 @@ impl Engine {
             user.hash = kdf.hash(password);
             user.state = State::Migrated;
         }
+        self.store.put_user(name, user);
         LoginOutcome::Success { migrated_now, from }
     }
 
     /// Resets an expired or forgotten password directly into a fresh Argon2id hash.
     pub fn reset_password(&mut self, name: &str, new_password: &str, now: u64) -> bool {
         let kdf = self.policy.kdf;
-        match self.users.get_mut(name) {
+        match self.store.get_user(name) {
             None => false,
-            Some(u) => {
+            Some(mut u) => {
                 u.hash = kdf.hash(new_password);
                 u.state = State::Migrated;
                 u.failures = 0;
                 u.next_allowed = 0;
                 u.last_login = now;
+                self.store.put_user(name, u);
                 true
             }
         }
@@ -195,10 +194,11 @@ impl Engine {
             return 0;
         }
         let mut n = 0;
-        for u in self.users.values_mut() {
-            if u.state == State::Md5 {
+        for name in self.store.names_in_state(State::Md5) {
+            if let Some(mut u) = self.store.get_user(&name) {
                 u.hash.clear();
                 u.state = State::Expired;
+                self.store.put_user(&name, u);
                 n += 1;
             }
         }
@@ -209,11 +209,13 @@ impl Engine {
     pub fn wrap_dormant_users(&mut self, now: u64, dormant_after_secs: u64) -> usize {
         let kdf = self.policy.kdf;
         let mut n = 0;
-        for u in self.users.values_mut() {
-            if u.state == State::Md5 && now.saturating_sub(u.last_login) >= dormant_after_secs {
+        for name in self.store.names_in_state(State::Md5) {
+            let Some(mut u) = self.store.get_user(&name) else { continue };
+            if now.saturating_sub(u.last_login) >= dormant_after_secs {
                 let wrapped = kdf.hash(&u.hash);
                 u.hash = wrapped;
                 u.state = State::WrappedMd5;
+                self.store.put_user(&name, u);
                 n += 1;
             }
         }
@@ -230,9 +232,11 @@ impl Engine {
         for (state, title) in sections {
             println!("# {}", title);
             let mut shown = 0;
-            for (name, u) in self.users.iter().filter(|(_, u)| u.state == state).take(count) {
-                println!("{}:{}", name, u.hash);
-                shown += 1;
+            for name in self.store.names_in_state(state).into_iter().take(count) {
+                if let Some(u) = self.store.get_user(&name) {
+                    println!("{}:{}", name, u.hash);
+                    shown += 1;
+                }
             }
             if shown == 0 {
                 println!("# (none in this state)");
@@ -242,7 +246,7 @@ impl Engine {
 
     /// Displays a user's stored state before and after attempting a live login.
     pub fn inspect_user(&mut self, name: &str, probe: &str, ip: &str, now: u64) {
-        match self.users.get(name) {
+        match self.store.get_user(name) {
             None => {
                 println!("  [inspect] {}: not found", name);
                 return;
@@ -252,7 +256,7 @@ impl Engine {
         let out = self.login(name, probe, ip, now);
         println!("            login(t={}, ip={}) -> {:?}", now, ip, out);
         println!("            notice: {}", out.notice(now));
-        if let Some(u) = self.users.get(name) {
+        if let Some(u) = self.store.get_user(name) {
             println!("            state after = {}", u.state.label());
         }
     }
@@ -277,7 +281,7 @@ mod tests {
     }
 
     fn hash(e: &Engine, name: &str) -> String {
-        e.users[name].hash.clone()
+        e.store.get_user(name).unwrap().hash
     }
 
     fn is_migrating_success(out: LoginOutcome, expected_from: State) -> bool {
@@ -332,10 +336,10 @@ mod tests {
         let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
         assert_eq!(e.login("alice", "wrong", IP, 100), LoginOutcome::InvalidCredentials { retry_at: 102 });
         assert_eq!(e.login("alice", "wrong", IP, 102), LoginOutcome::InvalidCredentials { retry_at: 106 });
-        assert_eq!(e.users["alice"].failures, 2);
+        assert_eq!(e.store.get_user("alice").unwrap().failures, 2);
         e.login("alice", PW, IP, 106);
-        assert_eq!(e.users["alice"].failures, 0);
-        assert_eq!(e.users["alice"].next_allowed, 0);
+        assert_eq!(e.store.get_user("alice").unwrap().failures, 0);
+        assert_eq!(e.store.get_user("alice").unwrap().next_allowed, 0);
         // The next failure starts again from the 2 second delay.
         assert_eq!(e.login("alice", "wrong", IP, 200), LoginOutcome::InvalidCredentials { retry_at: 202 });
     }
@@ -347,7 +351,7 @@ mod tests {
         for _ in 0..10 {
             assert!(matches!(e.login("alice", "wrong", IP, 101), LoginOutcome::Throttled { scope: Scope::Account, .. }));
         }
-        assert_eq!(e.users["alice"].failures, 1);
+        assert_eq!(e.store.get_user("alice").unwrap().failures, 1);
         assert_eq!(e.ips[IP].failures, 1);
     }
 

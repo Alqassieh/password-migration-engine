@@ -35,7 +35,7 @@ fn demo_single_user(users: &[DataUser]) {
     let out = e.login(&u.username, &u.password, home, 101);
     show("correct pw inside delay (t=101)", &out, 101);
     e.inspect_user(&u.username, &u.password, home, 103);
-    println!("  stored: {}", preview(e.hash_of(&u.username).expect("known user")));
+    println!("  stored: {}", preview(&e.hash_of(&u.username).expect("known user")));
     e.inspect_user(&u.username, "wrong-guess", home, 200);
 
     println!("  -- escalating per-account delay (2^failures seconds) --");
@@ -79,7 +79,7 @@ fn demo_dormant(users: &[DataUser]) {
     let mut b = Engine::new(Policy::new(OWASP, DormantStrategy::Wrap, deadline));
     b.import_md5_hash(&u.username, &u.md5_hash, 0);
     println!("  wrapped {} account(s)", b.wrap_dormant_users(900, 500));
-    println!("  raw MD5 still present at rest? {}", b.hash_of(&u.username) == Some(u.md5_hash.as_str()));
+    println!("  raw MD5 still present at rest? {}", b.hash_of(&u.username).as_deref() == Some(u.md5_hash.as_str()));
     b.inspect_user(&u.username, "wrong-pw", ip, 2_000);
     b.inspect_user(&u.username, &u.password, ip, 2_100);
 }
@@ -538,7 +538,7 @@ fn interactive() {
             "1" => {
                 if let Some(name) = prompt("  username: ") {
                     match (eng.state_of(&name), eng.hash_of(&name)) {
-                        (Some(state), Some(hash)) => println!("  {} state={} hash={}", name, state.label(), preview(hash)),
+                        (Some(state), Some(hash)) => println!("  {} state={} hash={}", name, state.label(), preview(&hash)),
                         _ => println!("  no such user '{}'", name),
                     }
                 }
