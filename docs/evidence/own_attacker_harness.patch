@@ -1,0 +1,37 @@
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -672,6 +672,26 @@
+     Ok(())
+ }
+ 
++/// MEASUREMENT HARNESS (scratch only, not committed): runs the menu's own attacker, crack_md5 and
++/// crack_argon2 unchanged, on exported slice files. Args: <md5_slice> <argon2_slice> <answer_key> <budget_secs>.
++fn cmd_crack_files(args: &[String]) {
++    let read = |p: &str| -> Vec<(String, String)> {
++        std::fs::read_to_string(p).expect("read slice").lines().filter_map(|l| l.split_once(':')).map(|(n, h)| (n.to_string(), h.to_string())).collect()
++    };
++    let (md5, argon, key) = (read(&args[0]), read(&args[1]), read(&args[2]));
++    let budget = Duration::from_secs(args[3].parse().expect("budget secs"));
++    let weak: std::collections::HashSet<&str> = key.iter().filter(|(_, k)| k == "weak").map(|(n, _)| n.as_str()).collect();
++    let wordlist = load_wordlist();
++    let split = |c: &[(String, String)]| { let w = c.iter().filter(|(n, _)| weak.contains(n.as_str())).count(); (w, c.len() - w) };
++    println!("wordlist: {} words; accounts: {} ({} weak / {} strong); budget {:?} per stage", wordlist.len(), md5.len(), weak.len(), md5.len() - weak.len(), budget);
++    let (c, t, tries) = crack_md5(&md5, &wordlist);
++    let (w, s) = split(&c);
++    println!("MD5      : cracked {} weak + {} strong = {} of {} in {:.3?}; {} candidate hashes, {:.0} hashes/s", w, s, c.len(), md5.len(), t, tries, tries as f64 / t.as_secs_f64());
++    let (c, t, tries) = crack_argon2(&argon, &wordlist, budget);
++    let (w, s) = split(&c);
++    println!("Argon2id : cracked {} weak + {} strong = {} of {} in {:.1?}; {} verifications, {:.1} verifications/s", w, s, c.len(), argon.len(), t, tries, tries as f64 / t.as_secs_f64());
++}
++
+ /// Interactive menu: one in-memory table the operator drives. Accounts start on MD5 and migrate only
+ /// when logged into, so the mix of states builds up live. This is the default `cargo run` entry point.
+ fn interactive() {
+@@ -801,6 +821,7 @@
+             cmd_export(&args[1..]);
+         }
+         Some("tune") => cmd_tune(&args[1..]),
++        Some("crack-files") => cmd_crack_files(&args[1..]),
+         Some("help" | "-h" | "--help") => print_usage(),
+         Some(other) => {
+             eprintln!("Unknown command '{}'.\n", other);

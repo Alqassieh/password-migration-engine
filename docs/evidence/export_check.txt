@@ -1,0 +1,18 @@
+SQLite export made by `export --db john_demo/accounts.db --dir john_demo` (commit 978ae1d, 2026-12-17)
+
+file mode            600 (accounts.db; no -wal/-shm left after the clean close), size 872448 bytes
+PRAGMA user_version  3
+users by state       migrated 2500
+audit by kind        account_imported 2500, login_migrated 2500 (max id 5000)
+triggers             audit_no_delete, audit_no_replace, audit_no_update
+argon2_slice.txt     2500 lines, all m=19456,t=2,p=1 (OWASP), read back from the file after migration
+md5_slice.txt        2500 lines of 32-hex MD5, read back from the file before migration
+answer_key.txt       1000 weak / 1500 strong (labels only)
+
+sha256
+  a12a273121671596b383c92a33b7cef09ec68ec8861b905ccf9e95647b37750a  md5_slice.txt   (deterministic: same CSV)
+  e2540e45b913fbf4753418bb367abcb7e63b1050c4aa1b8db7f49b8bb7e3596b  argon2_slice.txt (random salts: differs per run)
+  afb5f09fb7a62d61b2b7221fc65eb8784490f65bdd0a7aafc527d234acbc2f81  answer_key.txt
+  454fdbadb0ea63d82aa9f012e52541ab80f688c598e5f8264a97ccd91211f002  wordlist.txt (repo, 5000 words)
+
+Same export without --db (in memory): md5_slice.txt and answer_key.txt byte-identical to v0.0.8 (checked with cmp, 50 accounts).

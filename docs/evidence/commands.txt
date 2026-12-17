@@ -1,0 +1,20 @@
+Exact commands of the Checkpoint 1 measurement (repo root, commit 978ae1d)
+
+# 1. Build and export: a NEW SQLite file, 2500 synthetic accounts, real logins at OWASP (m=19456, t=2, p=1)
+cargo build --release --locked
+./target/release/password-migration export --db john_demo/accounts.db --dir john_demo     # 64.7 s wall
+
+# 2. Check the file (read-only, Python stdlib sqlite3)
+python3 -I -c "import sqlite3; c=sqlite3.connect('file:john_demo/accounts.db?mode=ro', uri=True); \
+  print(c.execute('PRAGMA user_version').fetchone(), c.execute('SELECT state, COUNT(*) FROM users GROUP BY state').fetchall())"
+stat -c '%a %n' john_demo/accounts.db*
+sha256sum john_demo/md5_slice.txt john_demo/argon2_slice.txt john_demo/answer_key.txt wordlist.txt
+
+# 3. The project's own attacker on those files (scratch copy with own_attacker_harness.patch applied;
+#    the patch only adds a `crack-files` command that calls the unchanged crack_md5 / crack_argon2)
+git apply docs/evidence/own_attacker_harness.patch          # in a scratch copy, never committed
+cargo build --release --locked
+./target/release/password-migration crack-files john_demo/md5_slice.txt john_demo/argon2_slice.txt john_demo/answer_key.txt 60
+# run 3 times back to back; outputs in own_attacker_run.txt
+
+# john_demo/ is in .gitignore: the .db file, the hash slices and the answer key are never committed.

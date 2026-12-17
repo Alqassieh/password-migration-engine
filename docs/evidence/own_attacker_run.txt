@@ -1,0 +1,13 @@
+# Raw output of the project's own attacker (NOT John), 3 runs, 2026-12-17, commit 978ae1d
+# command: <harness binary> crack-files john_demo/md5_slice.txt john_demo/argon2_slice.txt john_demo/answer_key.txt 60
+--- run 1 (09:00:21Z)
+wordlist: 5000 words; accounts: 2500 (1000 weak / 1500 strong); budget 60s per stage
+MD5      : cracked 1000 weak + 0 strong = 1000 of 2500 in 5.626ms; 5000 candidate hashes, 888714 hashes/s
+Argon2id : cracked 0 weak + 0 strong = 0 of 2500 in 60.0s; 3282 verifications, 54.7 verifications/s
+harness wall time: 60.0 s
+--- run 2 (09:01:32Z)
+MD5      : cracked 1000 weak + 0 strong = 1000 of 2500 in 5.872ms; 5000 candidate hashes, 851539 hashes/s
+Argon2id : cracked 0 weak + 0 strong = 0 of 2500 in 60.0s; 3243 verifications, 54.0 verifications/s
+--- run 3 (09:02:32Z)
+MD5      : cracked 1000 weak + 0 strong = 1000 of 2500 in 7.294ms; 5000 candidate hashes, 685460 hashes/s
+Argon2id : cracked 0 weak + 0 strong = 0 of 2500 in 60.0s; 3139 verifications, 52.3 verifications/s

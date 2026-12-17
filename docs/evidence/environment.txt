@@ -1,0 +1,38 @@
+Step 3E, Checkpoint 1: environment of the measurement (2026-12-17, UTC)
+
+Machine
+  CPU:     AMD EPYC 7763 64-Core Processor, 2 vCPUs (1 core x 2 threads, 1 socket), GitHub Codespace
+  Memory:  7 GiB
+  OS:      Ubuntu 24.04.5 LTS, kernel Linux 6.8.0-1073-azure x86_64
+  Rust:    rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1 (3acc79c0c 2026-11-05), release build
+  Code:    branch step3e/docs-and-offline-attack, commit 978ae1d (export --db), harness patch applied in a
+           scratch copy only (own_attacker_harness.patch)
+
+John the Ripper: NOT AVAILABLE for this run (no John number in this folder was measured on this machine)
+  1. apt core build (approved, then removed as instructed):
+       sudo apt-get update && sudo apt-get install -y john      -> john 1.9.0-2build1, john-data 1.9.0-2build1
+       version line: "John the Ripper password cracker, version 1.9.0" (core, not jumbo)
+       formats (core build has no --list=formats; from usage and `john --test=0`):
+         descrypt/bsdicrypt/md5crypt/bcrypt/LM/AFS/tripcode/dummy/crypt   -> no raw-md5, no argon2
+       removed: sudo apt-get remove -y john john-data   (dpkg state now: john "rc" = config files only)
+  2. jumbo from source (approved: official repo, release tag, outside the repo in ~/tools/john):
+       git ls-remote --tags https://github.com/openwall/john : the release tag is "1.9.0-Jumbo-1"
+         (capital J; no lowercase "1.9.0-jumbo-1" exists). Tag object 83a5e6bb18d0e09a766ea3f36b26388a1da46341.
+       git clone --depth 1 --branch 1.9.0-Jumbo-1 https://github.com/openwall/john ~/tools/john
+       git rev-parse HEAD: a16c8a76259ab870c07e5123c237b1900402d9a6 (2019-05-14)
+       build packages: build-essential libssl-dev zlib1g-dev libgmp-dev libbz2-dev pkg-config were all already
+         installed; `apt-get install -y` upgraded openssl, libssl3t64 and libssl-dev to 3.0.13-0ubuntu3.18.
+       attempt 1: cd src && ./configure && make -s clean && make -sj2
+         compiler: gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0; configure exit 0; make exit 2:
+         blake2.h:112:5: error: size of array element is not a multiple of its alignment
+         blake2.h:113:5: error: size of array element is not a multiple of its alignment
+         make[1]: *** [Makefile:1596: argon2_core_plug.o] Error 1
+       attempt 2 (the one fix attempt): ./configure CC=clang && make -s clean && make -sj2
+         compiler: Ubuntu clang version 18.1.3 (1ubuntu1) (already installed); configure exit 0; make exit 2:
+         ./blake2.h:112:23: error: size of array element of type 'blake2b_state' (aka 'struct __blake2b_state')
+           (368 bytes) isn't a multiple of its alignment (64 bytes)   (same at 113:20)
+       Cause: the 2019 release's Argon2/BLAKE2 header is rejected by GCC >= 11 and current clang when SIMD is on.
+       Stopped as instructed: no other source, fork, snap, binary or source patch was tried.
+       ~/tools/john (outside the repo) is left as it is; nothing was installed from it.
+
+Repository: untouched by every installation step (git status clean before and after).
