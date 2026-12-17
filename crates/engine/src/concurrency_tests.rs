@@ -261,7 +261,7 @@ fn race_bad_password_loses_to_another_bad_password<S: Store + 'static>(store: S)
     assert_eq!(count_for(s, "bob", AuditKind::LoginBadPassword), 1);
     assert_eq!(count_for(s, "bob", AuditKind::LoginBlockedAccountThrottle), 1);
     assert_eq!(e.ip_failures(IP), 1);
-    assert_eq!(e.ip_failures(IP3), 0);
+    assert_eq!(e.ip_failures(IP3), 1);
     assert_eq!((e.store().reads_of("alice"), e.store().reads_of("bob")), (2, 2));
 }
 
@@ -456,7 +456,7 @@ fn assert_parallel_wrong_guesses_at_one_instant<S: Store + Sync>(e: &Engine<S>, 
     assert_eq!((bad, throttled), (1, THREADS - 1), "{results:?}");
     assert_eq!(record(s, "alice").failures, 1);
     let ip_failures: u32 = (0..THREADS).map(|t| e.ip_failures(&format!("10.0.1.{t}"))).sum();
-    assert_eq!(ip_failures, 1);
+    assert_eq!(ip_failures, THREADS as u32);
 }
 
 /// I3 with spread-out times, so several guesses pass the throttle check and race on the counter. Some may lose
@@ -470,7 +470,7 @@ fn assert_parallel_wrong_guesses_lose_no_updates<S: Store + Sync>(e: &Engine<S>,
     assert_eq!(bad + throttled + errors, THREADS, "{results:?}");
     assert_eq!(record(s, "bob").failures as usize, bad);
     let ip_failures: u32 = (0..THREADS).map(|t| e.ip_failures(&format!("10.0.1.{t}"))).sum();
-    assert_eq!(ip_failures as usize, bad);
+    assert_eq!(ip_failures as usize, bad + throttled);
     assert!(bad >= 1);
     eprintln!("{label}: {bad} counted, {throttled} throttled, {errors} gave up");
 }

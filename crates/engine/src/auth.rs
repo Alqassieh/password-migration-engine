@@ -342,6 +342,13 @@ impl<S: Store> Engine<S> {
     /// deliberate exception to "every answer is audited"**: auditing them would make a shed request as costly as
     /// the load it is meant to refuse.
     ///
+    /// IP accounting: every denied answer about an account charges the IP exactly like an unknown username does
+    /// (a wrong password, an account in backoff, and an expired account, both when this login expires it and
+    /// afterwards), always after its event is stored; a store error charges nothing. So how soon an IP gets
+    /// throttled does not reveal whether a name exists. The trade-off: a real user who keeps retrying a locked
+    /// or expired account throttles their own IP (and so everyone behind a shared address), just as repeated
+    /// typos of a username already did.
+    ///
     /// Rehash on login: a correct password on a migrated account whose hash was made with other parameters than
     /// the policy's (`kdf::Verified::needs_rehash`) gets a new hash at the policy's parameters, written in the
     /// same compare-and-swap as the counter reset and audited as `LoginRehashed` instead of `LoginSucceeded`. The
@@ -438,6 +445,8 @@ impl<S: Store> Engine<S> {
                 self.dummy_verify(password, ops)?;
             }
             self.store.append_audit(event(AuditKind::LoginBlockedAccountThrottle, Some(user.state)))?;
+            // Charged like an unknown user, so the IP throttle does not reveal that this name exists.
+            self.record_ip_failure(ip, now);
             return Ok(Some(LoginOutcome::Throttled { scope: Scope::Account, retry_at: user.next_allowed }));
         }
 
@@ -455,13 +464,20 @@ impl<S: Store> Engine<S> {
                 expired,
                 event(AuditKind::LoginBlockedExpired, Some(State::Md5)),
             )?;
-            return Ok(won.then_some(LoginOutcome::PasswordResetRequired));
+            if !won {
+                return Ok(None);
+            }
+            // Charged like an unknown user (only once the write and its event are stored).
+            self.record_ip_failure(ip, now);
+            return Ok(Some(LoginOutcome::PasswordResetRequired));
         }
         if user.state == State::Expired {
             if *ops == 0 {
                 self.dummy_verify(password, ops)?;
             }
             self.store.append_audit(event(AuditKind::LoginBlockedExpired, Some(State::Expired)))?;
+            // Charged like an unknown user, so the IP throttle does not reveal that this name exists.
+            self.record_ip_failure(ip, now);
             return Ok(Some(LoginOutcome::PasswordResetRequired));
         }
 
@@ -726,11 +742,13 @@ mod tests {
     fn account_throttled_attempts_are_not_counted_as_failures() {
         let e = engine_with(DormantStrategy::Wrap, &["alice"]);
         e.login("alice", "wrong", IP, 100).unwrap();
-        for _ in 0..10 {
-            assert!(matches!(e.login("alice", "wrong", IP, 101).unwrap(), LoginOutcome::Throttled { scope: Scope::Account, .. }));
+        // Each account-throttled answer charges the IP like an unknown user; after 5 free failures the IP is blocked.
+        for i in 0..10 {
+            let expected = if i < 5 { Scope::Account } else { Scope::Ip };
+            assert!(matches!(e.login("alice", "wrong", IP, 101).unwrap(), LoginOutcome::Throttled { scope, .. } if scope == expected), "{i}");
         }
         assert_eq!(e.store.get_user("alice").unwrap().unwrap().failures, 1);
-        assert_eq!(e.ips.lock().unwrap()[IP].failures, 1);
+        assert_eq!(e.ips.lock().unwrap()[IP].failures, 6);
     }
 
     // ---------- d) unknown usernames ----------
@@ -838,7 +856,7 @@ mod tests {
     fn expired_account_is_revealed_without_the_right_password() {
         let e = engine_with(DormantStrategy::Expire, &["alice"]);
         assert_eq!(e.login("alice", "wrong", IP, DEADLINE).unwrap(), LoginOutcome::PasswordResetRequired);
-        assert!(!e.ips.lock().unwrap().contains_key(IP));
+        assert_eq!(e.ips.lock().unwrap()[IP].failures, 1);
     }
 
     // ---------- g) expire_dormant ----------
@@ -2053,5 +2071,69 @@ mod tests {
             assert_eq!(hash(&e, "alice"), stored, "{label}");
             assert_eq!(e.store.audit_count().unwrap(), 0, "{label}");
         }
+    }
+
+    // ---------- Step 3D checkpoint 4: the username oracle (variant B) ----------
+    const PROBE_IP: &str = "10.0.5.5";
+
+    /// The public answers an IP gets for `n` attempts on `name` at `now`.
+    fn probe_answers<S: Store>(e: &Engine<S>, name: &str, n: usize, now: u64) -> Vec<PublicOutcome> {
+        (0..n).map(|_| public_result(&e.login(name, "guess", PROBE_IP, now), now)).collect()
+    }
+
+    /// An IP probing a locked account sees exactly what an IP probing an unknown name sees, and is throttled after
+    /// the same number of attempts.
+    #[test]
+    fn locked_account_and_unknown_name_throttle_the_ip_alike() {
+        let locked = engine_with(DormantStrategy::Wrap, &["alice"]);
+        locked.login("alice", "wrong", "10.0.0.7", 100).unwrap(); // in backoff until 102, from another IP
+        let unknown = engine_with(DormantStrategy::Wrap, &["alice"]);
+        let a = probe_answers(&locked, "alice", 9, 101);
+        let b = probe_answers(&unknown, "ghost", 9, 101);
+        assert_eq!(a, b);
+        assert_eq!(a[..6], [PublicOutcome::Denied; 6]);
+        assert!(a[6..].iter().all(|o| matches!(o, PublicOutcome::TooManyAttempts { .. })), "{a:?}");
+        assert_eq!(locked.ip_failures(PROBE_IP), unknown.ip_failures(PROBE_IP));
+        assert_eq!(locked.store.get_user("alice").unwrap().unwrap().failures, 1); // never counted on the account
+    }
+
+    /// The same for an expired account: the first attempt expires it lazily, the rest find it expired.
+    #[test]
+    fn expired_account_and_unknown_name_throttle_the_ip_alike() {
+        let expired = engine_with(DormantStrategy::Expire, &["alice"]);
+        let unknown = engine_with(DormantStrategy::Expire, &["alice"]);
+        let a = probe_answers(&expired, "alice", 9, DEADLINE + 1);
+        let b = probe_answers(&unknown, "ghost", 9, DEADLINE + 1);
+        assert_eq!(a, b);
+        assert_eq!(a[..6], [PublicOutcome::Denied; 6]);
+        assert!(a[6..].iter().all(|o| matches!(o, PublicOutcome::TooManyAttempts { .. })), "{a:?}");
+        assert_eq!(expired.state_of("alice").unwrap(), Some(State::Expired));
+        assert_eq!(expired.ip_failures(PROBE_IP), 6);
+        // Already expired (from a fresh IP): charged too.
+        expired.login("alice", PW, "10.0.5.6", DEADLINE + 2).unwrap();
+        assert_eq!(expired.ip_failures("10.0.5.6"), 1);
+    }
+
+    /// I7 on the newly charged paths: if the event (or the expiry write) cannot be stored, the answer is Err and
+    /// the IP is not charged.
+    #[test]
+    fn failing_store_charges_nothing_on_the_throttled_and_expired_paths() {
+        // Account throttle.
+        let e = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        e.login("alice", "wrong", "10.0.0.7", 100).unwrap();
+        e.store.fail_audit.set(true);
+        assert_eq!(e.login("alice", PW, PROBE_IP, 101), Err(StoreError::Unavailable));
+        assert_eq!(e.ip_failures(PROBE_IP), 0);
+        // Lazy expiry: the compare-and-swap with its event fails.
+        let e = failing_engine(DormantStrategy::Expire, &["alice"]);
+        e.store.fail_audit.set(true);
+        assert_eq!(e.login("alice", PW, PROBE_IP, DEADLINE), Err(StoreError::Unavailable));
+        assert_eq!((e.ip_failures(PROBE_IP), e.state_of("alice").unwrap()), (0, Some(State::Md5)));
+        // Already expired.
+        e.store.fail_audit.set(false);
+        e.login("alice", PW, "10.0.0.7", DEADLINE).unwrap();
+        e.store.fail_audit.set(true);
+        assert_eq!(e.login("alice", PW, PROBE_IP, DEADLINE + 1), Err(StoreError::Unavailable));
+        assert_eq!(e.ip_failures(PROBE_IP), 0);
     }
 }
