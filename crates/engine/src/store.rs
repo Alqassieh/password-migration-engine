@@ -6,7 +6,10 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
 /// One stored account. The fields are visible only inside this crate.
-#[derive(Clone)]
+///
+/// `PartialEq` compares every field and is what compare-and-swap writes check. There is deliberately no
+/// `Debug`, so a hash cannot end up in a log or an assertion message by accident.
+#[derive(Clone, PartialEq)]
 pub struct UserRecord {
     pub(crate) hash: String,
     pub(crate) state: State,
@@ -203,6 +206,24 @@ pub trait Store {
     /// Appends one event, for paths that change no record.
     fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError>;
 
+    /// Replaces the record with `new` only if the stored record still equals `expected` in every field, and
+    /// appends `event` in the same atomic step.
+    ///
+    /// `Ok(true)`: both were written. `Ok(false)`: the record changed or no longer exists since it was read;
+    /// nothing was written and no event was stored.
+    fn put_user_audited_if_unchanged(
+        &self,
+        name: &str,
+        expected: &UserRecord,
+        new: UserRecord,
+        event: AuditEvent,
+    ) -> Result<bool, StoreError>;
+
+    /// Inserts the record only if no account has this name, and appends `event` in the same atomic step.
+    ///
+    /// `Ok(true)`: both were written. `Ok(false)`: the name exists; nothing was written and no event was stored.
+    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError>;
+
     /// Writes every record and appends every event, all-or-nothing: on error, no record and no event is written.
     fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError>;
 
@@ -285,6 +306,33 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    fn put_user_audited_if_unchanged(
+        &self,
+        name: &str,
+        expected: &UserRecord,
+        new: UserRecord,
+        event: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        // The comparison and both writes happen under one lock, so no other write can land in between.
+        let mut inner = self.lock()?;
+        if inner.users.get(name) != Some(expected) {
+            return Ok(false);
+        }
+        inner.users.insert(name.to_string(), new);
+        inner.append(event);
+        Ok(true)
+    }
+
+    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
+        let mut inner = self.lock()?;
+        if inner.users.contains_key(name) {
+            return Ok(false);
+        }
+        inner.users.insert(name.to_string(), user);
+        inner.append(event);
+        Ok(true)
+    }
+
     fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
         // Once the lock is held, nothing below can fail.
         let mut inner = self.lock()?;
@@ -305,6 +353,57 @@ impl Store for MemoryStore {
 
     fn audit_count(&self) -> Result<usize, StoreError> {
         Ok(self.lock()?.audit.len())
+    }
+}
+
+/// Lets several test engines share one store by reference (for example, a second engine that lands a reset or a
+/// login between another engine's read and its write). Test-only: production code owns its store.
+#[cfg(test)]
+impl<S: Store + ?Sized> Store for &S {
+    fn get_user(&self, name: &str) -> Result<Option<UserRecord>, StoreError> {
+        (**self).get_user(name)
+    }
+    fn put_user(&self, name: &str, user: UserRecord) -> Result<(), StoreError> {
+        (**self).put_user(name, user)
+    }
+    fn put_users(&self, batch: Vec<(String, UserRecord)>) -> Result<(), StoreError> {
+        (**self).put_users(batch)
+    }
+    fn user_count(&self) -> Result<usize, StoreError> {
+        (**self).user_count()
+    }
+    fn count_in_state(&self, state: State) -> Result<usize, StoreError> {
+        (**self).count_in_state(state)
+    }
+    fn names_in_state(&self, state: State) -> Result<Vec<String>, StoreError> {
+        (**self).names_in_state(state)
+    }
+    fn put_user_audited(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<(), StoreError> {
+        (**self).put_user_audited(name, user, event)
+    }
+    fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError> {
+        (**self).append_audit(event)
+    }
+    fn put_user_audited_if_unchanged(
+        &self,
+        name: &str,
+        expected: &UserRecord,
+        new: UserRecord,
+        event: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        (**self).put_user_audited_if_unchanged(name, expected, new, event)
+    }
+    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
+        (**self).insert_user_audited_if_absent(name, user, event)
+    }
+    fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
+        (**self).put_users_audited(batch, events)
+    }
+    fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        (**self).recent_audit(limit)
+    }
+    fn audit_count(&self) -> Result<usize, StoreError> {
+        (**self).audit_count()
     }
 }
 

@@ -1,6 +1,8 @@
 //! Password storage migration engine (library crate).
 
 pub mod auth;
+#[cfg(test)]
+mod concurrency_tests;
 pub mod kdf;
 pub mod policy;
 pub mod sim;

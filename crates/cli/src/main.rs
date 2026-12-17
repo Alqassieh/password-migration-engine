@@ -242,7 +242,7 @@ fn cmd_inspect(args: &[String]) {
 
     // Day 0 is the untouched legacy table. For later days, replay the same login simulation as the demo
     // (same seed), but at full OWASP parameters so the stored hashes look exactly like production.
-    let mut eng = if opts.day == 0 {
+    let eng = if opts.day == 0 {
         build_engine(&users, Policy::new(OWASP, opts.strategy, DEADLINE_DAY * DAY))
     } else {
         println!("  advancing the login simulation {} day(s) at OWASP params (this can take several seconds)...", opts.day);
@@ -339,7 +339,7 @@ fn cmd_export(args: &[String]) {
 
     // AFTER: migrate the same slice through the actual rehash-on-login mechanism at OWASP parameters.
     // Distinct IPs and timestamps keep the per-IP / per-account throttles from interfering.
-    let mut eng = build_engine(slice, Policy::new(OWASP, DormantStrategy::Wrap, u64::MAX / 2));
+    let eng = build_engine(slice, Policy::new(OWASP, DormantStrategy::Wrap, u64::MAX / 2));
     println!("  migrating {} accounts via rehash-on-login at OWASP params (a few seconds)...", n);
     for (i, u) in slice.iter().enumerate() {
         or_exit(eng.login(&u.username, &u.password, &u.ip, 1 + i as u64));

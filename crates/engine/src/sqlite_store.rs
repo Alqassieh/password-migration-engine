@@ -74,6 +74,13 @@ const UPSERT: &str = "INSERT INTO users (name, hash, state, failures, next_allow
      ON CONFLICT (name) DO UPDATE SET hash = excluded.hash, state = excluded.state, failures = excluded.failures, \
      next_allowed = excluded.next_allowed, last_login = excluded.last_login";
 
+/// Compare-and-swap: changes the row only if every column still has the value that was read.
+const UPDATE_IF_UNCHANGED: &str = "UPDATE users SET hash = ?1, state = ?2, failures = ?3, next_allowed = ?4, last_login = ?5 \
+     WHERE name = ?6 AND hash = ?7 AND state = ?8 AND failures = ?9 AND next_allowed = ?10 AND last_login = ?11";
+
+const INSERT_IF_ABSENT: &str = "INSERT INTO users (name, hash, state, failures, next_allowed, last_login) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (name) DO NOTHING";
+
 const SELECT_USER: &str = "SELECT hash, state, failures, next_allowed, last_login FROM users WHERE name = ?1";
 
 /// Keeps user records in a SQLite database file.
@@ -176,6 +183,65 @@ impl Store for SqliteStore {
     fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError> {
         let conn = self.conn()?;
         insert_audit(&conn, &event)
+    }
+
+    fn put_user_audited_if_unchanged(
+        &self,
+        name: &str,
+        expected: &UserRecord,
+        new: UserRecord,
+        event: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(to_store_error)?;
+        let changed = {
+            let mut stmt = tx.prepare_cached(UPDATE_IF_UNCHANGED).map_err(to_store_error)?;
+            stmt.execute(params![
+                new.hash,
+                state_to_text(new.state),
+                new.failures,
+                to_i64(new.next_allowed)?,
+                to_i64(new.last_login)?,
+                name,
+                expected.hash,
+                state_to_text(expected.state),
+                expected.failures,
+                to_i64(expected.next_allowed)?,
+                to_i64(expected.last_login)?,
+            ])
+            .map_err(to_store_error)?
+        };
+        if changed != 1 {
+            // Lost the race (or the account is gone): dropping `tx` rolls back, and no event is stored.
+            return Ok(false);
+        }
+        insert_audit(&tx, &event)?;
+        tx.commit().map_err(to_store_error)?;
+        Ok(true)
+    }
+
+    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(to_store_error)?;
+        let inserted = {
+            let mut stmt = tx.prepare_cached(INSERT_IF_ABSENT).map_err(to_store_error)?;
+            stmt.execute(params![
+                name,
+                user.hash,
+                state_to_text(user.state),
+                user.failures,
+                to_i64(user.next_allowed)?,
+                to_i64(user.last_login)?,
+            ])
+            .map_err(to_store_error)?
+        };
+        if inserted != 1 {
+            // The name exists: dropping `tx` rolls back, and no event is stored.
+            return Ok(false);
+        }
+        insert_audit(&tx, &event)?;
+        tx.commit().map_err(to_store_error)?;
+        Ok(true)
     }
 
     fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
@@ -535,7 +601,7 @@ mod tests {
             e.import_md5_hash("bob", &md5_hex(PW), 0).unwrap();
             assert_eq!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::Md5 });
         }
-        let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+        let e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
         assert_eq!(e.state_of("alice").unwrap(), Some(State::Migrated));
         let hash = e.hash_of("alice").unwrap().unwrap();
         assert!(hash.starts_with("$argon2id$"));
@@ -554,7 +620,7 @@ mod tests {
         }
         assert_eq!(get(&db.open(), "alice"), Some((md5_hex(PW), State::Md5, 0, 0, 0)));
         {
-            let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+            let e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
             assert_eq!(e.login("alice", "wrong", IP, 100).unwrap(), LoginOutcome::InvalidCredentials { retry_at: 102 });
         }
         let (hash, state, failures, next_allowed, last_login) = get(&db.open(), "alice").unwrap();
@@ -579,7 +645,7 @@ mod tests {
             e.login("a", PW, IP, 100).unwrap();
             assert_eq!(e.expire_dormant(1_000).unwrap(), 2);
         }
-        let mut e = Engine::with_store(policy(DormantStrategy::Expire, 1_000), db.open());
+        let e = Engine::with_store(policy(DormantStrategy::Expire, 1_000), db.open());
         let c = e.counts().unwrap();
         assert_eq!((c.md5, c.wrapped, c.migrated, c.expired), (0, 0, 1, 2));
         for name in ["b", "c"] {
@@ -598,7 +664,7 @@ mod tests {
             e.import_md5_hash("recent", &md5_hex(PW), 900).unwrap();
             assert_eq!(e.wrap_dormant_users(1_000, 500).unwrap(), 1);
         }
-        let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+        let e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
         let c = e.counts().unwrap();
         assert_eq!((c.md5, c.wrapped, c.migrated, c.expired), (1, 1, 0, 0));
         assert_eq!(e.state_of("dormant").unwrap(), Some(State::WrappedMd5));
@@ -1215,7 +1281,7 @@ PRAGMA user_version = 1;
         let s = db.open();
         assert_eq!(all_audit(&s), expected);
         // Logging continues after the reopen, with the next id.
-        let mut e = Engine::with_store(policy(DormantStrategy::Expire, 100_000), s);
+        let e = Engine::with_store(policy(DormantStrategy::Expire, 100_000), s);
         e.login("bob", "new-pw", IP, 100_004).unwrap();
         let s = db.open();
         assert_eq!(s.audit_count().unwrap(), 13);
