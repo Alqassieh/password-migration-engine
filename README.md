@@ -41,13 +41,14 @@ Needs a Rust toolchain. There are no other dependencies at run time.
 cargo test --workspace --locked                  # the full test suite (212 tests)
 cargo run -- demo                                # three scripted demos: one user, dormant accounts, a 30-day simulation
 cargo run                                        # interactive menu over 2500 synthetic accounts (option 7 quits)
-cargo run -- inspect user0003 --day 7            # one account's state after 7 simulated days, then a live login
+cargo run --release -- inspect user0003 --day 7  # simulate 7 days (about a minute), show one account, then prompt for a live login
 cargo run --release -- tune                      # recommends Argon2id parameters for this machine; reads and changes nothing
 cargo run --release -- export --db john_demo/accounts.db --count 50   # NEW SQLite file, real logins, hash slices
 cargo run -- help                                # every command and option
 ```
 
 - **Data:** the synthetic accounts and their plaintext passwords are in `user_table.csv` and `sim_credentials.csv` (simulation only).
+- **Speed:** use `--release` for `inspect --day N`; a debug build simulates at OWASP cost very slowly (more than 10 minutes for 7 days here).
 - **`export`:** refuses an existing database file. Without `--count` it exports all 2500 accounts, which took 64.7 s in the measured run.
 - **The offline-attack measurement:** reproduce it with [docs/evidence/commands.txt](docs/evidence/commands.txt).
 
