@@ -19,6 +19,12 @@ const SCHEMA_VERSION_1: i64 = 1;
 /// How long a connection waits for another connection's lock before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
+/// How long to wait between tries when switching a new file to WAL finds it locked.
+const WAL_RETRY_SLEEP: Duration = Duration::from_millis(10);
+
+/// How many times to try switching to WAL: the tries and their sleeps stay within `BUSY_TIMEOUT`.
+const WAL_MAX_TRIES: u32 = (BUSY_TIMEOUT.as_millis() / WAL_RETRY_SLEEP.as_millis()) as u32;
+
 const CREATE_SCHEMA: &str = "
 CREATE TABLE users (
     name         TEXT    NOT NULL PRIMARY KEY,
@@ -92,12 +98,9 @@ impl SqliteStore {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut conn = Connection::open_with_flags(path, flags).map_err(to_store_error)?;
 
+        // The busy timeout must be set before the WAL switch, so every later lock wait is covered by it.
         conn.busy_timeout(BUSY_TIMEOUT).map_err(to_store_error)?;
-        let mode: String =
-            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0)).map_err(to_store_error)?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(StoreError::Unavailable);
-        }
+        enable_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "FULL").map_err(to_store_error)?;
         conn.pragma_update(None, "foreign_keys", true).map_err(to_store_error)?;
 
@@ -206,6 +209,25 @@ impl Store for SqliteStore {
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0)).map_err(to_store_error)?;
         usize::try_from(n).map_err(|_| StoreError::Corrupt)
     }
+}
+
+/// Switches the database to WAL mode.
+///
+/// When several connections open a brand-new file at the same moment, `PRAGMA journal_mode=WAL` can return
+/// SQLITE_BUSY at once: SQLite does not call the busy handler for it. So a busy answer is retried after a short
+/// sleep, at most `WAL_MAX_TRIES` times (within `BUSY_TIMEOUT` in total), and then reported as `Unavailable`.
+fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
+    for _ in 0..WAL_MAX_TRIES {
+        match conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => return Err(StoreError::Unavailable),
+            Err(rusqlite::Error::SqliteFailure(err, _)) if err.code == ErrorCode::DatabaseBusy => {
+                std::thread::sleep(WAL_RETRY_SLEEP);
+            }
+            Err(e) => return Err(to_store_error(e)),
+        }
+    }
+    Err(StoreError::Unavailable)
 }
 
 /// Creates the schema in a new database, upgrades a version 1 database, or checks the version of an existing one.
@@ -718,6 +740,34 @@ mod tests {
         assert_eq!(s.user_count().unwrap(), THREADS * (SINGLE + BATCH));
         assert_eq!(s.count_in_state(State::Migrated).unwrap(), THREADS * BATCH);
         assert_eq!(get(&s, "t3-u049"), Some(("h".to_string(), State::Md5, 0, 0, 49)));
+    }
+
+    /// Four connections opening the same brand-new file at once, 50 times over. Before the WAL retry, about
+    /// one run in ten failed with Unavailable because the WAL switch returned SQLITE_BUSY at once.
+    #[test]
+    fn concurrent_open_of_a_new_file_is_reliable() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 50;
+        let start = Instant::now();
+        for round in 0..ROUNDS {
+            let db = TempDb::new("concurrent-open");
+            let barrier = Barrier::new(THREADS);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            SqliteStore::open(&db.path).map(|s| s.user_count())
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    assert_eq!(h.join().unwrap(), Ok(Ok(0)), "round {round}");
+                }
+            });
+            assert_eq!(db.raw().pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).unwrap(), "wal");
+        }
+        eprintln!("concurrent_open_of_a_new_file_is_reliable: {:.2?}", start.elapsed());
     }
 
     // ---------- k) batch atomicity ----------
