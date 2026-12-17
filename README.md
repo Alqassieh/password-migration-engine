@@ -39,7 +39,7 @@ minute. A saved run is in `john_results/`.
 
 ## How the mechanism and attack are implemented
 
-**The migration mechanism** (`src/main.rs`):
+**The migration mechanism** (`crates/engine/src/`):
 
 - Each account carries a state: `md5`, `wrapped`, `migrated`, or `expired`.
 - On login (`login()`), a still-`md5` account is verified against its MD5 hash with a
@@ -54,7 +54,7 @@ minute. A saved run is in `john_results/`.
 
 **The attack** (offline dictionary / wordlist):
 
-- In-program (`crack_md5` and `crack_argon2` in `src/main.rs`): against MD5 it hashes each wordlist
+- In-program (`crack_md5` and `crack_argon2` in `crates/cli/src/main.rs`): against MD5 it hashes each wordlist
   entry once and looks it up against all targets at once — because the hashes are unsalted, one pass
   hits every account. Against Argon2id it must verify each candidate against every salt separately,
   at memory-hard cost, under a time budget — which is why it recovers almost nothing.
