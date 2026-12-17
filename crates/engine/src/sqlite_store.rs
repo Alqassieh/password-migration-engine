@@ -236,6 +236,434 @@ fn create_owner_only(_path: &Path) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Engine;
+    use crate::kdf::{md5_hex, SIM_FAST};
+    use crate::policy::{DormantStrategy, LoginOutcome, Policy};
+    use crate::store::MemoryStore;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Instant;
+
+    const PW: &str = "right-pw";
+    const IP: &str = "10.0.0.1";
+
+    /// A unique database path under the system temp folder. Dropping it deletes the
+    /// `.db`, `.db-wal` and `.db-shm` files, and a `.db-journal` left if switching to WAL failed.
+    struct TempDb {
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let db = TempDb { path: std::env::temp_dir().join(format!("pme-test-{}-{}-{}.db", std::process::id(), tag, n)) };
+            db.remove_files();
+            db
+        }
+
+        fn with_suffix(&self, suffix: &str) -> PathBuf {
+            let mut s = self.path.clone().into_os_string();
+            s.push(suffix);
+            PathBuf::from(s)
+        }
+
+        fn open(&self) -> SqliteStore {
+            SqliteStore::open(&self.path).unwrap()
+        }
+
+        /// A plain rusqlite connection, for tests that must reach past `SqliteStore`.
+        fn raw(&self) -> Connection {
+            let c = Connection::open(&self.path).unwrap();
+            c.busy_timeout(BUSY_TIMEOUT).unwrap();
+            c
+        }
+
+        fn remove_files(&self) {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(self.with_suffix(suffix));
+            }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            self.remove_files();
+        }
+    }
+
+    fn rec(state: State, hash: &str, failures: u32, next_allowed: u64, last_login: u64) -> UserRecord {
+        UserRecord { hash: hash.to_string(), state, failures, next_allowed, last_login }
+    }
+
+    /// Every field of a record, for comparisons (UserRecord itself has no PartialEq or Debug).
+    fn fields(u: &UserRecord) -> (String, State, u32, u64, u64) {
+        (u.hash.clone(), u.state, u.failures, u.next_allowed, u.last_login)
+    }
+
+    fn get(s: &impl Store, name: &str) -> Option<(String, State, u32, u64, u64)> {
+        s.get_user(name).unwrap().as_ref().map(fields)
+    }
+
+    fn policy(strategy: DormantStrategy, deadline: u64) -> Policy {
+        Policy::new(SIM_FAST, strategy, deadline)
+    }
+
+    // ---------- a) store conformance, run for both stores ----------
+    fn conformance<S: Store>(s: &S) {
+        assert_eq!(s.user_count().unwrap(), 0);
+        assert!(s.get_user("nobody").unwrap().is_none());
+
+        // Round trip, then replace.
+        s.put_user("bob", rec(State::Md5, "h1", 0, 0, 5)).unwrap();
+        assert_eq!(get(s, "bob"), Some(("h1".to_string(), State::Md5, 0, 0, 5)));
+        s.put_user("bob", rec(State::Migrated, "h2", 3, 7, 9)).unwrap();
+        assert_eq!(get(s, "bob"), Some(("h2".to_string(), State::Migrated, 3, 7, 9)));
+        assert_eq!(s.user_count().unwrap(), 1);
+
+        // A batch writes every record, including a replacement of an existing one.
+        let batch = vec![
+            ("\u{e9}mile".to_string(), rec(State::Md5, "e", 0, 0, 1)),
+            ("alice".to_string(), rec(State::Md5, "a", 0, 0, 2)),
+            ("Zed".to_string(), rec(State::Md5, "z", 0, 0, 3)),
+            ("bob".to_string(), rec(State::Expired, "", 1, 2, 4)),
+            ("carol".to_string(), rec(State::WrappedMd5, "c", 0, 0, 5)),
+        ];
+        let expected: Vec<_> = batch.iter().map(|(n, u)| (n.clone(), fields(u))).collect();
+        s.put_users(batch).unwrap();
+        for (name, f) in &expected {
+            assert_eq!(get(s, name).as_ref(), Some(f), "record {name}");
+        }
+        assert_eq!(s.user_count().unwrap(), 5);
+        s.put_users(Vec::new()).unwrap();
+        assert_eq!(s.user_count().unwrap(), 5);
+
+        assert_eq!(s.count_in_state(State::Md5).unwrap(), 3);
+        assert_eq!(s.count_in_state(State::WrappedMd5).unwrap(), 1);
+        assert_eq!(s.count_in_state(State::Migrated).unwrap(), 0);
+        assert_eq!(s.count_in_state(State::Expired).unwrap(), 1);
+
+        // Sorted byte by byte, like Rust strings: 'Z' < 'a' < 'e-acute'.
+        assert_eq!(s.names_in_state(State::Md5).unwrap(), ["Zed", "alice", "\u{e9}mile"]);
+        assert_eq!(s.names_in_state(State::Expired).unwrap(), ["bob"]);
+        assert!(s.names_in_state(State::Migrated).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_store_conformance() {
+        conformance(&MemoryStore::default());
+    }
+
+    #[test]
+    fn sqlite_store_conformance() {
+        let db = TempDb::new("conformance");
+        conformance(&db.open());
+    }
+
+    // ---------- b) persistence ----------
+    #[test]
+    fn records_survive_reopen() {
+        let db = TempDb::new("reopen");
+        let big = i64::MAX as u64;
+        {
+            let s = db.open();
+            s.put_user("alice", rec(State::Migrated, "$argon2id$x", 0, 0, 10)).unwrap();
+            s.put_users(vec![
+                ("bob".to_string(), rec(State::Md5, "5f4dcc3b5aa765d61d8327deb882cf99", 4, big, big)),
+                ("carol".to_string(), rec(State::Expired, "", 0, 0, 0)),
+            ])
+            .unwrap();
+        }
+        let s = db.open();
+        assert_eq!(get(&s, "alice"), Some(("$argon2id$x".to_string(), State::Migrated, 0, 0, 10)));
+        assert_eq!(get(&s, "bob"), Some(("5f4dcc3b5aa765d61d8327deb882cf99".to_string(), State::Md5, 4, big, big)));
+        assert_eq!(get(&s, "carol"), Some((String::new(), State::Expired, 0, 0, 0)));
+        assert_eq!(s.user_count().unwrap(), 3);
+    }
+
+    // ---------- c) engine end to end ----------
+    #[test]
+    fn engine_migration_survives_reopen() {
+        let db = TempDb::new("engine");
+        {
+            let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+            e.import_md5_hash("alice", &md5_hex(PW), 0).unwrap();
+            e.import_md5_hash("bob", &md5_hex(PW), 0).unwrap();
+            assert_eq!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::Md5 });
+        }
+        let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+        assert_eq!(e.state_of("alice").unwrap(), Some(State::Migrated));
+        let hash = e.hash_of("alice").unwrap().unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(SIM_FAST.verify(PW, &hash));
+        assert_eq!(e.login("alice", PW, IP, 200).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+        assert_eq!(e.hash_of("alice").unwrap().unwrap(), hash);
+        assert_eq!(e.state_of("bob").unwrap(), Some(State::Md5));
+    }
+
+    #[test]
+    fn wrong_password_never_migrates_on_disk() {
+        let db = TempDb::new("wrongpw");
+        {
+            let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+            e.import_md5_hash("alice", &md5_hex(PW), 0).unwrap();
+        }
+        assert_eq!(get(&db.open(), "alice"), Some((md5_hex(PW), State::Md5, 0, 0, 0)));
+        {
+            let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+            assert_eq!(e.login("alice", "wrong", IP, 100).unwrap(), LoginOutcome::InvalidCredentials { retry_at: 102 });
+        }
+        let (hash, state, failures, next_allowed, last_login) = get(&db.open(), "alice").unwrap();
+        // Unchanged: state, hash and last login.
+        assert_eq!(state, State::Md5);
+        assert_eq!(hash, md5_hex(PW));
+        assert_eq!(last_login, 0);
+        // Changed as designed: the account's failure counter and next allowed time.
+        assert_eq!(failures, 1);
+        assert_eq!(next_allowed, 102);
+    }
+
+    // ---------- d) dormant strategies persist ----------
+    #[test]
+    fn expire_persists_after_reopen() {
+        let db = TempDb::new("expire");
+        {
+            let mut e = Engine::with_store(policy(DormantStrategy::Expire, 1_000), db.open());
+            for name in ["a", "b", "c"] {
+                e.import_md5_hash(name, &md5_hex(PW), 0).unwrap();
+            }
+            e.login("a", PW, IP, 100).unwrap();
+            assert_eq!(e.expire_dormant(1_000).unwrap(), 2);
+        }
+        let mut e = Engine::with_store(policy(DormantStrategy::Expire, 1_000), db.open());
+        let c = e.counts().unwrap();
+        assert_eq!((c.md5, c.wrapped, c.migrated, c.expired), (0, 0, 1, 2));
+        for name in ["b", "c"] {
+            assert_eq!(e.state_of(name).unwrap(), Some(State::Expired));
+            assert_eq!(e.hash_of(name).unwrap().as_deref(), Some(""));
+        }
+        assert_eq!(e.login("b", PW, IP, 1_001).unwrap(), LoginOutcome::PasswordResetRequired);
+    }
+
+    #[test]
+    fn wrap_persists_after_reopen() {
+        let db = TempDb::new("wrap");
+        {
+            let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+            e.import_md5_hash("dormant", &md5_hex(PW), 0).unwrap();
+            e.import_md5_hash("recent", &md5_hex(PW), 900).unwrap();
+            assert_eq!(e.wrap_dormant_users(1_000, 500).unwrap(), 1);
+        }
+        let mut e = Engine::with_store(policy(DormantStrategy::Wrap, 100_000), db.open());
+        let c = e.counts().unwrap();
+        assert_eq!((c.md5, c.wrapped, c.migrated, c.expired), (1, 1, 0, 0));
+        assert_eq!(e.state_of("dormant").unwrap(), Some(State::WrappedMd5));
+        assert!(e.hash_of("dormant").unwrap().unwrap().starts_with("$argon2id$"));
+        assert_eq!(e.state_of("recent").unwrap(), Some(State::Md5));
+        assert_eq!(e.login("dormant", PW, IP, 1_001).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::WrappedMd5 });
+    }
+
+    // ---------- e) hostile names ----------
+    #[test]
+    fn hostile_usernames_round_trip() {
+        let db = TempDb::new("hostile");
+        let long = "n".repeat(100_000);
+        let names = ["x'; DROP TABLE users;--", "", long.as_str(), "\u{540d}\u{524d}-\u{dc}n\u{ef}c\u{f8}d\u{e9}-\u{1f642}", "a\"b", "%_*?"];
+        {
+            let s = db.open();
+            for (i, name) in names.iter().enumerate() {
+                s.put_user(name, rec(State::Md5, &format!("hash{i}"), 0, 0, i as u64)).unwrap();
+            }
+        }
+        let s = db.open();
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(get(&s, name), Some((format!("hash{i}"), State::Md5, 0, 0, i as u64)));
+        }
+        assert_eq!(s.user_count().unwrap(), names.len());
+        let mut sorted: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        sorted.sort();
+        assert_eq!(s.names_in_state(State::Md5).unwrap(), sorted);
+        let tables: i64 =
+            db.raw().query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 1);
+    }
+
+    // ---------- f) corruption ----------
+    /// Writes a row that breaks the CHECK constraints, through a raw connection that ignores them.
+    fn insert_bad_row(db: &TempDb, name: &str, state: &str, failures: i64, next_allowed: i64) {
+        let raw = db.raw();
+        raw.pragma_update(None, "ignore_check_constraints", true).unwrap();
+        raw.execute(
+            "INSERT INTO users (name, hash, state, failures, next_allowed, last_login) VALUES (?1, 'h', ?2, ?3, ?4, 0)",
+            params![name, state, failures, next_allowed],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn invalid_state_row_is_corrupt() {
+        let db = TempDb::new("badstate");
+        let s = db.open();
+        insert_bad_row(&db, "evil", "hacked", 0, 0);
+        assert!(matches!(s.get_user("evil"), Err(StoreError::Corrupt)));
+    }
+
+    #[test]
+    fn negative_or_oversized_number_row_is_corrupt() {
+        let db = TempDb::new("badnum");
+        let s = db.open();
+        insert_bad_row(&db, "neg-failures", "md5", -1, 0);
+        insert_bad_row(&db, "neg-time", "md5", 0, -5);
+        insert_bad_row(&db, "huge-failures", "md5", 4_294_967_296, 0);
+        for name in ["neg-failures", "neg-time", "huge-failures"] {
+            assert!(matches!(s.get_user(name), Err(StoreError::Corrupt)), "{name}");
+        }
+    }
+
+    #[test]
+    fn non_database_file_is_corrupt() {
+        let db = TempDb::new("notadb");
+        std::fs::write(&db.path, vec![0x42u8; 4096]).unwrap();
+        assert!(matches!(SqliteStore::open(&db.path), Err(StoreError::Corrupt)));
+    }
+
+    // ---------- g) open failures ----------
+    #[test]
+    fn open_directory_is_unavailable() {
+        assert!(matches!(SqliteStore::open(std::env::temp_dir()), Err(StoreError::Unavailable)));
+    }
+
+    #[test]
+    fn open_in_missing_directory_is_unavailable() {
+        let dir = std::env::temp_dir().join(format!("pme-missing-dir-{}", std::process::id()));
+        assert!(!dir.exists());
+        assert!(matches!(SqliteStore::open(dir.join("x.db")), Err(StoreError::Unavailable)));
+        assert!(!dir.exists());
+    }
+
+    // ---------- h) schema version ----------
+    #[test]
+    fn unknown_schema_version_is_refused() {
+        let db = TempDb::new("version");
+        drop(db.open());
+        db.raw().pragma_update(None, "user_version", 99).unwrap();
+        assert!(matches!(SqliteStore::open(&db.path), Err(StoreError::Corrupt)));
+        db.raw().pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+        assert!(SqliteStore::open(&db.path).is_ok());
+    }
+
+    // ---------- i) WAL ----------
+    #[test]
+    fn journal_mode_is_wal() {
+        let db = TempDb::new("wal");
+        let s = db.open();
+        let own: String = s.conn().unwrap().pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+        assert_eq!(own, "wal");
+        // WAL is stored in the file, so a separate connection sees it too.
+        let other: String = db.raw().pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+        assert_eq!(other, "wal");
+    }
+
+    // ---------- j) concurrency ----------
+    #[test]
+    fn concurrent_writers_with_separate_connections() {
+        const THREADS: usize = 4;
+        const SINGLE: usize = 50;
+        const BATCH: usize = 10;
+        let db = TempDb::new("concurrent");
+        let start = Instant::now();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let path = db.path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || -> Result<(), StoreError> {
+                    barrier.wait(); // every thread opens the new file at the same moment
+                    let s = SqliteStore::open(&path)?;
+                    for i in 0..SINGLE {
+                        s.put_user(&format!("t{t}-u{i:03}"), rec(State::Md5, "h", 0, 0, i as u64))?;
+                    }
+                    let batch = (0..BATCH).map(|i| (format!("t{t}-b{i:03}"), rec(State::Migrated, "h", 0, 0, 0))).collect();
+                    s.put_users(batch)
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), Ok(()));
+        }
+        eprintln!("concurrent_writers_with_separate_connections: {:.2?}", start.elapsed());
+        let s = db.open();
+        assert_eq!(s.user_count().unwrap(), THREADS * (SINGLE + BATCH));
+        assert_eq!(s.count_in_state(State::Migrated).unwrap(), THREADS * BATCH);
+        assert_eq!(get(&s, "t3-u049"), Some(("h".to_string(), State::Md5, 0, 0, 49)));
+    }
+
+    // ---------- k) batch atomicity ----------
+    /// Puts one known record in place and returns what it looks like.
+    fn seed_keep(s: &SqliteStore) -> Option<(String, State, u32, u64, u64)> {
+        s.put_user("keep", rec(State::Md5, "keep-hash", 0, 0, 1)).unwrap();
+        get(s, "keep")
+    }
+
+    fn assert_no_partial_writes(s: &SqliteStore, keep_before: &Option<(String, State, u32, u64, u64)>) {
+        assert_eq!(&get(s, "keep"), keep_before);
+        for name in ["a", "boom", "bad", "c"] {
+            assert!(s.get_user(name).unwrap().is_none(), "{name} must not exist");
+        }
+        assert_eq!(s.user_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn batch_failure_mid_transaction_rolls_back() {
+        let db = TempDb::new("rollback");
+        let s = db.open();
+        let keep_before = seed_keep(&s);
+        // A trigger, added only for this test, aborts the insert of the third record in the batch.
+        db.raw()
+            .execute_batch(
+                "CREATE TRIGGER reject_boom BEFORE INSERT ON users WHEN NEW.name = 'boom' \
+                 BEGIN SELECT RAISE(ABORT, 'rejected by test trigger'); END;",
+            )
+            .unwrap();
+        let batch = vec![
+            ("a".to_string(), rec(State::Md5, "a", 0, 0, 0)),
+            ("keep".to_string(), rec(State::Migrated, "changed", 9, 9, 9)),
+            ("boom".to_string(), rec(State::Md5, "b", 0, 0, 0)),
+            ("c".to_string(), rec(State::Md5, "c", 0, 0, 0)),
+        ];
+        assert!(s.put_users(batch).is_err());
+        assert_no_partial_writes(&s, &keep_before);
+    }
+
+    #[test]
+    fn batch_with_unrepresentable_value_writes_nothing() {
+        let db = TempDb::new("unrepresentable");
+        let s = db.open();
+        let keep_before = seed_keep(&s);
+        let batch = vec![
+            ("a".to_string(), rec(State::Md5, "a", 0, 0, 0)),
+            ("keep".to_string(), rec(State::Migrated, "changed", 9, 9, 9)),
+            ("bad".to_string(), rec(State::Md5, "b", 0, u64::MAX, 0)), // above i64::MAX
+            ("c".to_string(), rec(State::Md5, "c", 0, 0, 0)),
+        ];
+        assert!(s.put_users(batch).is_err());
+        assert_no_partial_writes(&s, &keep_before);
+    }
+
+    // ---------- l) file permissions ----------
+    #[cfg(unix)]
+    #[test]
+    fn database_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let db = TempDb::new("mode");
+        let s = db.open();
+        s.put_user("alice", rec(State::Md5, "h", 0, 0, 0)).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mode = std::fs::metadata(db.with_suffix(suffix)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file{suffix}");
+        }
+    }
 
     #[test]
     fn empty_path_is_refused_before_creating_a_file() {
