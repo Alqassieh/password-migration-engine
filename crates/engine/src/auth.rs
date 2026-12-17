@@ -69,7 +69,8 @@ struct Verdict {
     state: State,
     hash: String,
     ok: bool,
-    /// The new Argon2id hash of the password, when a correct password migrates an MD5 or wrapped account.
+    /// The new Argon2id hash of the password, at the policy's parameters: when a correct password migrates an
+    /// MD5 or wrapped account, or rehashes a migrated account whose hash was made with other parameters.
     new_hash: Option<String>,
 }
 
@@ -262,10 +263,13 @@ impl<S: Store> Engine<S> {
         rec.next_allowed
     }
 
-    /// Checks a password against one (state, hash) pair, and computes the migration hash when it is correct.
+    /// Checks a password against one (state, hash) pair, and computes the new hash when a correct password
+    /// migrates the account (MD5 or wrapped) or its migrated hash needs a rehash (other parameters than the policy).
     ///
-    /// Costs exactly one Argon2 operation, except a correct password on a wrapped account (verify, then the
-    /// migration hash: 2). An MD5 check is not Argon2, so a wrong MD5 password spends a dummy verify instead.
+    /// Costs one Argon2 operation, or two in these cases: a correct password on a wrapped account (verify, then
+    /// the migration hash); a correct password on a migrated account that needs a rehash (verify, then the new
+    /// hash); and, rule R4, a wrong password on such a stale migrated account (verify, then one dummy verify at
+    /// the policy's parameters). An MD5 check is not Argon2, so a wrong MD5 password spends a dummy verify instead.
     ///
     /// A stored hash that is not usable (malformed, or parameters over `STORED_HASH_LIMITS`) is never run: one
     /// dummy verify is spent instead and the record is reported `Err(Corrupt)`, which `login` pads to 2 operations.
@@ -278,11 +282,24 @@ impl<S: Store> Engine<S> {
                 }
                 ok
             }
-            State::WrappedMd5 => self.verify_stored(&md5_hex(password), password, &user.hash, ops)?,
-            State::Migrated => self.verify_stored(password, password, &user.hash, ops)?,
+            State::WrappedMd5 => self.verify_stored(&md5_hex(password), password, &user.hash, ops)?.ok,
+            State::Migrated => {
+                let verified = self.verify_stored(password, password, &user.hash, ops)?;
+                if verified.needs_rehash && !verified.ok {
+                    // R4: a stale (often cheaper) hash must not answer a wrong guess faster than an unknown user,
+                    // whose dummy verify runs at the policy's parameters.
+                    self.dummy_verify(password, ops)?;
+                }
+                return self.with_new_hash(password, user, verified.ok, verified.ok && verified.needs_rehash, ops);
+            }
             State::Expired => false,
         };
-        let new_hash = if ok && user.state != State::Migrated {
+        self.with_new_hash(password, user, ok, ok && user.state != State::Migrated, ops)
+    }
+
+    /// Finishes a verdict: hashes the password at the policy's parameters when `rehash` is set (counted in `ops`).
+    fn with_new_hash(&self, password: &str, user: &UserRecord, ok: bool, rehash: bool, ops: &mut u32) -> Result<Verdict, StoreError> {
+        let new_hash = if rehash {
             *ops += 1;
             Some(self.kdf_hash(password)?)
         } else {
@@ -292,12 +309,12 @@ impl<S: Store> Engine<S> {
     }
 
     /// One Argon2 check of `secret` against a stored hash, counted in `ops`. An unusable stored hash costs one
-    /// dummy verify instead (keyed by `password`) and is `Err(Corrupt)`.
-    fn verify_stored(&self, secret: &str, password: &str, stored: &str, ops: &mut u32) -> Result<bool, StoreError> {
+    /// dummy verify instead (keyed by `password`) and is `Err(Corrupt)`; it is never rehashed.
+    fn verify_stored(&self, secret: &str, password: &str, stored: &str, ops: &mut u32) -> Result<Verified, StoreError> {
         match self.kdf_check(secret, stored) {
             Ok(verified) => {
                 *ops += 1;
-                Ok(verified.ok)
+                Ok(verified)
             }
             Err(_) => {
                 self.dummy_verify(password, ops)?;
@@ -325,12 +342,27 @@ impl<S: Store> Engine<S> {
     /// deliberate exception to "every answer is audited"**: auditing them would make a shed request as costly as
     /// the load it is meant to refuse.
     ///
+    /// Rehash on login: a correct password on a migrated account whose hash was made with other parameters than
+    /// the policy's (`kdf::Verified::needs_rehash`) gets a new hash at the policy's parameters, written in the
+    /// same compare-and-swap as the counter reset and audited as `LoginRehashed` instead of `LoginSucceeded`. The
+    /// answer is still `Success { migrated_now: false, from: Migrated }`. A wrong password, a hash already at the
+    /// policy's parameters, an MD5 or wrapped account (they migrate instead) and an unusable hash never rehash.
+    /// After a lost race the hash has changed, so the password is checked again against the new hash.
+    ///
     /// Uniform cost: every attempt that gets a permit performs exactly one Argon2 operation before answering,
     /// whatever the path (unknown user, throttled or expired account, wrong or right password), using a dummy
-    /// hash where there is no real one. The exception is a correct password on a wrapped account (2: verify,
-    /// then rehash), which the `Success` answer reveals anyway. Every `Err` returned after Argon2 work began is
-    /// padded to 2 operations, so a failing store gives the same answer at the same cost on every path. Lost
-    /// races add one operation per re-verification.
+    /// hash at the policy's current parameters where there is no real one. The exceptions cost 2: a correct
+    /// password on a wrapped account (verify, then the migration hash) or on a stale migrated account (verify,
+    /// then the rehash), which the `Success` answer reveals anyway; and (R4) a wrong password on a stale migrated
+    /// account (verify, then one dummy). Every `Err` returned after Argon2 work began is padded to 2 operations,
+    /// so a failing store gives the same answer at the same cost on every path. Lost races add one operation
+    /// per re-verification.
+    ///
+    /// For stale migrated accounts the guarantee is about time, not the count: a wrong guess is never faster
+    /// than an unknown user's answer (its extra dummy verify alone costs as much). It can be slower by the cost
+    /// of verifying the stale hash, which depends on that hash's old parameters, so timing can reveal that an
+    /// account still has an old-parameter hash (never whether a password was right). Wrapped hashes made with
+    /// old parameters are not padded this way (see the Step 3D notes).
     ///
     /// A stored hash that is malformed or names parameters over `kdf::STORED_HASH_LIMITS` is never run (a
     /// planted hash could otherwise cost terabytes of memory or hours of CPU): the login returns `Err(Corrupt)`
@@ -461,12 +493,19 @@ impl<S: Store> Engine<S> {
         new.failures = 0;
         new.next_allowed = 0;
         new.last_login = now;
-        let migrated_now = verdict.new_hash.is_some();
+        let migrated_now = verdict.new_hash.is_some() && from != State::Migrated;
+        let rehashed = verdict.new_hash.is_some() && from == State::Migrated;
         if let Some(hash) = &verdict.new_hash {
             new.hash = hash.clone();
             new.state = State::Migrated;
         }
-        let kind = if migrated_now { AuditKind::LoginMigrated } else { AuditKind::LoginSucceeded };
+        let kind = if migrated_now {
+            AuditKind::LoginMigrated
+        } else if rehashed {
+            AuditKind::LoginRehashed
+        } else {
+            AuditKind::LoginSucceeded
+        };
         if !self.store.put_user_audited_if_unchanged(name, &user, new, event(kind, Some(from)))? {
             return Ok(None);
         }
@@ -1356,6 +1395,12 @@ mod tests {
         e.login("frank", CANARY, IP, DEADLINE + 1).unwrap(); // already expired
         e.expire_dormant(DEADLINE).unwrap(); // erin
         e.import_md5_hash("erin", &md5_hex(CANARY), 0).unwrap(); // import refused
+        // gina has a migrated hash made with other parameters than the policy's: her login rehashes it.
+        let stale = crate::kdf::KdfParams::new(16, 1, 1).unwrap().hash(CANARY).unwrap();
+        hashes.push(stale.clone());
+        e.store.put_user("gina", UserRecord { hash: stale, state: State::Migrated, failures: 0, next_allowed: 0, last_login: 0 }).unwrap();
+        e.login("gina", CANARY, IP, 400).unwrap(); // rehashed
+        hashes.push(hash(&e, "gina"));
         collect(&e, &mut hashes);
 
         let mut forbidden: Vec<String> = [CANARY, WRONG, RESET].iter().flat_map(|p| [p.to_string(), md5_hex(p)]).collect();
@@ -1377,9 +1422,8 @@ mod tests {
                 }
             }
         }
-        // The scenario reaches every kind, so every kind was checked. LoginRehashed is written by login only from
-        // Step 3D checkpoint 3; this exemption goes away there, when the scenario adds a rehashing login.
-        for kind in AuditKind::ALL.into_iter().filter(|k| *k != AuditKind::LoginRehashed) {
+        // The scenario reaches every kind, so every kind was checked.
+        for kind in AuditKind::ALL {
             assert!(all.iter().any(|ev| ev.kind() == kind), "{kind:?} not reached");
         }
     }
@@ -1960,5 +2004,54 @@ mod tests {
         let exported = e.export_hashes(&names).unwrap();
         assert_eq!(exported, [("bob".to_string(), hash(&e, "bob")), ("alice".to_string(), md5_hex(PW))]);
         assert!(SIM_FAST.verify(PW, &exported[0].1));
+    }
+
+    // ---------- Step 3D checkpoint 3: rehash cost (I5, R4) ----------
+    /// A policy a little stronger than SIM_FAST, so a SIM_FAST-era migrated hash is stale.
+    fn rehash_policy() -> Policy {
+        Policy::new(crate::kdf::KdfParams::new(16, 1, 1).unwrap(), DormantStrategy::Wrap, DEADLINE)
+    }
+
+    /// Operation counts for a migrated account with a current or a stale hash, right or wrong password, with a
+    /// working store and with a store whose writes fail. With the failing store every path is the same Err at 2
+    /// operations, so right and wrong passwords cost the same; nothing is counted.
+    #[test]
+    fn rehash_op_counts_per_path_and_with_a_failing_store() {
+        let stale = SIM_FAST.hash(PW).unwrap();
+        let fresh = crate::kdf::KdfParams::new(16, 1, 1).unwrap().hash(PW).unwrap();
+        // (stored hash, password, ops with a working store, ops when writes fail)
+        let cases = [(&stale, PW, 2), (&stale, "wrong", 2), (&fresh, PW, 1), (&fresh, "wrong", 1)];
+        for (stored, password, ops_ok) in cases {
+            for failing in [false, true] {
+                let e = Engine::with_store(rehash_policy(), FailingStore::default());
+                let user = UserRecord { hash: stored.clone(), state: State::Migrated, failures: 0, next_allowed: 0, last_login: 0 };
+                e.store.inner.put_user("alice", user).unwrap();
+                let before = snapshot(&e, "alice");
+                e.store.fail_writes.set(failing);
+                let (out, ops) = with_ops(&e, |e| e.login("alice", password, IP, 100));
+                let label = format!("stale={} {password} failing={failing}", *stored == stale);
+                if failing {
+                    assert_eq!((out, ops), (Err(StoreError::Unavailable), 2), "{label}");
+                    assert_eq!(snapshot(&e, "alice"), before, "{label}");
+                } else {
+                    assert!(out.is_ok(), "{label}");
+                    assert_eq!(ops, ops_ok, "{label}");
+                }
+            }
+        }
+    }
+
+    /// Hostile or unusable stored hashes stay Err(Corrupt) at 2 operations under a policy that would otherwise
+    /// rehash, and are never replaced.
+    #[test]
+    fn hostile_stored_hashes_are_never_rehashed() {
+        for (label, stored) in hostile::hashes() {
+            let e = Engine::new(rehash_policy());
+            plant(&e, "alice", State::Migrated, &stored);
+            let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 100));
+            assert_eq!((out, ops), (Err(StoreError::Corrupt), 2), "{label}");
+            assert_eq!(hash(&e, "alice"), stored, "{label}");
+            assert_eq!(e.store.audit_count().unwrap(), 0, "{label}");
+        }
     }
 }

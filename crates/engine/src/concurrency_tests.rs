@@ -781,3 +781,246 @@ fn planted_hostile_hashes_are_refused<S: Store>(store: S) {
     assert_eq!(e.store().audit_count().unwrap(), 0);
     assert_eq!(e.ip_failures(IP), 0);
 }
+
+// ---------- Step 3D checkpoint 3: rehash on login ----------
+use crate::kdf::{KdfParams, Verified};
+use std::sync::Mutex;
+
+/// The policy parameters of these tests: a little stronger than SIM_FAST, so a SIM_FAST-era hash is stale.
+fn current() -> KdfParams {
+    KdfParams::new(16, 1, 1).unwrap()
+}
+
+fn rehash_policy() -> Policy {
+    Policy::new(current(), DormantStrategy::Wrap, DEADLINE)
+}
+
+/// Writes a migrated account whose hash of PW was made with `kdf`.
+fn plant_migrated<S: Store>(store: &S, name: &str, kdf: KdfParams, failures: u32) -> UserRecord {
+    let user = UserRecord { hash: kdf.hash(PW).unwrap(), state: State::Migrated, failures, next_allowed: 0, last_login: 0 };
+    store.put_user(name, user.clone()).unwrap();
+    user
+}
+
+/// The hash verifies PW and is already at the policy's parameters.
+fn at_policy(hash: &str) -> bool {
+    current().check(PW, hash) == Ok(Verified { ok: true, needs_rehash: false })
+}
+
+on_both_stores!(
+    rehash_is_skipped_when_parameters_match,
+    stale_hash_is_rehashed_on_a_correct_login,
+    wrong_guess_on_a_stale_hash_never_rehashes,
+    race_rehash_loses_to_a_password_reset,
+    race_rehash_loses_to_another_rehash,
+    race_rehash_reuses_its_check_after_a_bad_guess_in_the_gap,
+);
+
+fn rehash_is_skipped_when_parameters_match<S: Store>(store: S) {
+    let before = plant_migrated(&store, "alice", current(), 0);
+    let e = Engine::with_store(rehash_policy(), store);
+    let ops = e.argon2_ops();
+    assert_eq!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+    assert_eq!(e.argon2_ops() - ops, 1);
+    assert_eq!(events(e.store()), [ev(100, "alice", Some(IP), AuditKind::LoginSucceeded, Some(State::Migrated))]);
+    assert_eq!(record(e.store(), "alice").hash, before.hash);
+}
+
+/// I2: one rehash, after the right password only, in the success write (counters reset, LoginRehashed); the new
+/// hash is at the policy's parameters, so the next login does not rehash again.
+fn stale_hash_is_rehashed_on_a_correct_login<S: Store>(store: S) {
+    let before = plant_migrated(&store, "alice", SIM_FAST, 1);
+    assert_eq!(current().check(PW, &before.hash), Ok(Verified { ok: true, needs_rehash: true }));
+    let e = Engine::with_store(rehash_policy(), store);
+    let ops = e.argon2_ops();
+    assert_eq!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+    assert_eq!(e.argon2_ops() - ops, 2); // verify the old hash, hash at the policy's parameters
+    assert_eq!(events(e.store()), [ev(100, "alice", Some(IP), AuditKind::LoginRehashed, Some(State::Migrated))]);
+    let after = record(e.store(), "alice");
+    assert_ne!(after.hash, before.hash);
+    assert!(at_policy(&after.hash));
+    assert_eq!((after.state, after.failures, after.next_allowed, after.last_login), (State::Migrated, 0, 0, 100));
+    let ops = e.argon2_ops();
+    assert_eq!(e.login("alice", PW, IP, 101).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+    assert_eq!(e.argon2_ops() - ops, 1);
+    assert_eq!(events(e.store()).last().map(|ev| ev.kind()), Some(AuditKind::LoginSucceeded));
+    assert_eq!(record(e.store(), "alice").hash, after.hash);
+}
+
+/// I2 and R4: a wrong guess on a stale account keeps its hash, counts a failure, and costs 2 operations.
+fn wrong_guess_on_a_stale_hash_never_rehashes<S: Store>(store: S) {
+    let before = plant_migrated(&store, "alice", SIM_FAST, 0);
+    let e = Engine::with_store(rehash_policy(), store);
+    let ops = e.argon2_ops();
+    assert!(matches!(e.login("alice", "wrong", IP, 100).unwrap(), LoginOutcome::InvalidCredentials { .. }));
+    assert_eq!(e.argon2_ops() - ops, 2);
+    let after = record(e.store(), "alice");
+    assert_eq!((after.hash.as_str(), after.failures), (before.hash.as_str(), 1));
+    assert_eq!(events(e.store()), [ev(100, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Migrated))]);
+}
+
+/// A reset lands between the read and the rehash write: the write loses, the password is checked again against
+/// the reset hash (wrong now), and the reset survives. 2 + 1 operations.
+fn race_rehash_loses_to_a_password_reset<S: Store + 'static>(store: S) {
+    plant_migrated(&store, "alice", SIM_FAST, 0);
+    let e = Engine::with_store(
+        rehash_policy(),
+        GapStore::new(store, move |inner: &S, _name: &str, n: usize| {
+            if n == 1 {
+                let mut admin = Engine::with_store(rehash_policy(), inner);
+                assert!(admin.reset_password("alice", "new-pw", 100).unwrap());
+            }
+        }),
+    );
+    let ops = e.argon2_ops();
+    assert!(matches!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::InvalidCredentials { .. }));
+    assert_eq!(e.argon2_ops() - ops, 3);
+    let s = &e.store().inner;
+    let after = record(s, "alice");
+    assert!(current().verify("new-pw", &after.hash) && after.failures == 1);
+    assert_eq!(count(s, AuditKind::LoginRehashed), 0);
+    assert_eq!(events(s).iter().map(|ev| ev.kind()).collect::<Vec<_>>(), [AuditKind::PasswordReset, AuditKind::LoginBadPassword]);
+}
+
+/// Another login rehashes first: this one's write loses, it checks again against the new hash (at the policy's
+/// parameters now, so no second rehash) and answers with LoginSucceeded. 2 + 1 operations.
+fn race_rehash_loses_to_another_rehash<S: Store + 'static>(store: S) {
+    plant_migrated(&store, "alice", SIM_FAST, 0);
+    let e = Engine::with_store(
+        rehash_policy(),
+        GapStore::new(store, move |inner: &S, _name: &str, n: usize| {
+            if n == 1 {
+                let other = Engine::with_store(rehash_policy(), inner);
+                let won = other.login("alice", PW, IP2, 100).unwrap();
+                assert_eq!(won, LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+            }
+        }),
+    );
+    let ops = e.argon2_ops();
+    assert_eq!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+    assert_eq!(e.argon2_ops() - ops, 3);
+    let s = &e.store().inner;
+    assert_eq!((count(s, AuditKind::LoginRehashed), count(s, AuditKind::LoginSucceeded)), (1, 1));
+    assert_eq!(events(s)[0].ip(), Some(IP2)); // the other login's rehash came first
+    assert!(at_policy(&record(s, "alice").hash));
+}
+
+/// A bad guess lands in the gap: only the counters changed, so the check (and its new hash) is reused with no
+/// further operation, and the rehash write resets the counters.
+fn race_rehash_reuses_its_check_after_a_bad_guess_in_the_gap<S: Store + 'static>(store: S) {
+    let before = plant_migrated(&store, "alice", SIM_FAST, 0);
+    let e = Engine::with_store(
+        rehash_policy(),
+        GapStore::new(store, move |inner: &S, _name: &str, n: usize| {
+            if n == 1 {
+                let other = Engine::with_store(rehash_policy(), inner);
+                assert!(matches!(other.login("alice", "wrong", IP2, 50).unwrap(), LoginOutcome::InvalidCredentials { .. }));
+            }
+        }),
+    );
+    let ops = e.argon2_ops();
+    assert_eq!(e.login("alice", PW, IP, 100).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+    assert_eq!(e.argon2_ops() - ops, 2);
+    assert_eq!(e.store().reads_of("alice"), 2);
+    let s = &e.store().inner;
+    assert_eq!(events(s).iter().map(|ev| ev.kind()).collect::<Vec<_>>(), [AuditKind::LoginBadPassword, AuditKind::LoginRehashed]);
+    let after = record(s, "alice");
+    assert!(after.hash != before.hash && at_policy(&after.hash) && after.failures == 0);
+}
+
+/// Forwards every call to `inner`, and records the (kind, hash) of each compare-and-swap write that won.
+struct RecordingStore<S: Store> {
+    inner: S,
+    writes: Mutex<Vec<(AuditKind, String)>>,
+}
+
+impl<S: Store> Store for RecordingStore<S> {
+    fn get_user(&self, name: &str) -> Result<Option<UserRecord>, StoreError> {
+        self.inner.get_user(name)
+    }
+    fn put_user(&self, name: &str, user: UserRecord) -> Result<(), StoreError> {
+        self.inner.put_user(name, user)
+    }
+    fn put_users(&self, batch: Vec<(String, UserRecord)>) -> Result<(), StoreError> {
+        self.inner.put_users(batch)
+    }
+    fn user_count(&self) -> Result<usize, StoreError> {
+        self.inner.user_count()
+    }
+    fn count_in_state(&self, state: State) -> Result<usize, StoreError> {
+        self.inner.count_in_state(state)
+    }
+    fn names_in_state(&self, state: State) -> Result<Vec<String>, StoreError> {
+        self.inner.names_in_state(state)
+    }
+    fn put_user_audited(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<(), StoreError> {
+        self.inner.put_user_audited(name, user, event)
+    }
+    fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError> {
+        self.inner.append_audit(event)
+    }
+    fn put_user_audited_if_unchanged(
+        &self,
+        name: &str,
+        expected: &UserRecord,
+        new: UserRecord,
+        event: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        let written = (event.kind(), new.hash.clone());
+        let won = self.inner.put_user_audited_if_unchanged(name, expected, new, event)?;
+        if won {
+            self.writes.lock().unwrap().push(written);
+        }
+        Ok(won)
+    }
+    fn insert_user_audited_if_absent(
+        &self,
+        name: &str,
+        user: UserRecord,
+        imported: AuditEvent,
+        refused: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        self.inner.insert_user_audited_if_absent(name, user, imported, refused)
+    }
+    fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
+        self.inner.put_users_audited(batch, events)
+    }
+    fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        self.inner.recent_audit(limit)
+    }
+    fn audit_count(&self) -> Result<usize, StoreError> {
+        self.inner.audit_count()
+    }
+}
+
+/// I2 under threads: 8 correct logins on one stale account give exactly one rehash. The final hash is the one
+/// the LoginRehashed write stored, every LoginSucceeded write kept it, and it is at the policy's parameters.
+fn assert_parallel_logins_rehash_once<S: Store + Sync>(store: S, label: &str) {
+    let before = plant_migrated(&store, "alice", SIM_FAST, 0);
+    let e = Engine::with_store(rehash_policy(), RecordingStore { inner: store, writes: Mutex::new(Vec::new()) });
+    let results = run_parallel(&e, label, |e, ip, _| e.login("alice", PW, ip, 100));
+    let success = Ok(LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+    assert!(results.iter().all(|r| *r == success), "{results:?}");
+    let s = &e.store().inner;
+    assert_eq!((count(s, AuditKind::LoginRehashed), count(s, AuditKind::LoginSucceeded)), (1, THREADS - 1));
+    assert_eq!(s.audit_count().unwrap(), THREADS);
+    let writes = e.store().writes.lock().unwrap().clone();
+    assert_eq!(writes.len(), THREADS);
+    let rehashed: Vec<&String> = writes.iter().filter(|(k, _)| *k == AuditKind::LoginRehashed).map(|(_, h)| h).collect();
+    assert_eq!(rehashed.len(), 1);
+    let final_hash = record(s, "alice").hash;
+    assert_eq!(*rehashed[0], final_hash);
+    assert!(writes.iter().all(|(_, h)| *h == final_hash));
+    assert!(final_hash != before.hash && at_policy(&final_hash));
+}
+
+#[test]
+fn parallel_correct_logins_rehash_once_on_memory_store() {
+    assert_parallel_logins_rehash_once(crate::store::MemoryStore::default(), "parallel rehash memory");
+}
+
+#[test]
+fn parallel_correct_logins_rehash_once_on_sqlite_store() {
+    let db = TempDb::new("parallel-rehash");
+    assert_parallel_logins_rehash_once(db.open(), "parallel rehash sqlite");
+}
