@@ -17,7 +17,7 @@ pub const SIM_FAST: KdfParams = KdfParams { m_kib: 8, t: 1, p: 1 };
 
 impl KdfParams {
     /// Hashes a secret using Argon2id with a fresh random salt and returns a PHC-formatted string.
-    pub fn hash(&self, secret: &str) -> String {
+    pub(crate) fn hash(&self, secret: &str) -> String {
         let params = Params::new(self.m_kib, self.t, self.p, None).expect("valid params");
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let salt = SaltString::generate(&mut OsRng);
@@ -41,7 +41,7 @@ pub fn md5_hex(pw: &str) -> String {
 }
 
 /// Compares two strings in constant time to prevent timing side-channel leaks.
-pub fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -49,7 +49,7 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 /// Calculates exponential backoff delay (2^failures seconds) capped at `cap`.
-pub fn backoff(exp: u32, cap: u64) -> u64 {
+pub(crate) fn backoff(exp: u32, cap: u64) -> u64 {
     (1u64 << exp.min(20)).min(cap)
 }
 

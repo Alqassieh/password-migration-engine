@@ -68,12 +68,12 @@ pub enum DormantStrategy {
 }
 
 pub struct Policy {
-    pub kdf: KdfParams,
-    pub strategy: DormantStrategy,
-    pub migration_deadline: u64,
-    pub max_delay_secs: u64,
-    pub ip_free_failures: u32,
-    pub ip_window_secs: u64,
+    pub(crate) kdf: KdfParams,
+    pub(crate) strategy: DormantStrategy,
+    pub(crate) migration_deadline: u64,
+    pub(crate) max_delay_secs: u64,
+    pub(crate) ip_free_failures: u32,
+    pub(crate) ip_window_secs: u64,
 }
 
 impl Policy {
