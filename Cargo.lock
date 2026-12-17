@@ -135,10 +135,7 @@ dependencies = [
 name = "password-migration"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "engine",
- "md-5",
- "rand",
 ]
 
 [[package]]
