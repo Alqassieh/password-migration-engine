@@ -370,6 +370,78 @@ fn cmd_export(args: &[String]) {
 }
 
 /// Prints command-line usage.
+// ---------- Parameter tuning ----------
+struct TuneArgs {
+    target: Duration,
+    ceiling_kib: u32,
+}
+
+/// Parses `tune [--target-ms N] [--max-mib N]`. The ceiling must be between the floor (19 MiB) and 128 MiB.
+fn parse_tune_args(args: &[String]) -> Result<TuneArgs, String> {
+    let floor_mib = engine::tune::FLOOR.m_kib().div_ceil(1024);
+    let max_mib = engine::tune::DEFAULT_CEILING_KIB / 1024;
+    let mut target_ms: u64 = engine::tune::DEFAULT_TARGET.as_millis() as u64;
+    let mut mib: u32 = max_mib;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--target-ms" => {
+                let v = it.next().ok_or("--target-ms needs a number of milliseconds")?;
+                target_ms = v.parse().map_err(|_| format!("--target-ms expects a whole number, got '{}'", v))?;
+                if target_ms == 0 {
+                    return Err("--target-ms must be at least 1".to_string());
+                }
+            }
+            "--max-mib" => {
+                let v = it.next().ok_or("--max-mib needs a number of MiB")?;
+                mib = v.parse().map_err(|_| format!("--max-mib expects a whole number, got '{}'", v))?;
+                if mib < floor_mib || mib > max_mib {
+                    return Err(format!("--max-mib must be between {} (the OWASP floor) and {}, got {}", floor_mib, max_mib, mib));
+                }
+            }
+            other => return Err(format!("unexpected argument '{}'", other)),
+        }
+    }
+    Ok(TuneArgs { target: Duration::from_millis(target_ms), ceiling_kib: mib * 1024 })
+}
+
+/// Recommends Argon2id parameters for this machine by timing real hashes. It never builds an engine or opens a
+/// store: nothing is read or changed.
+fn cmd_tune(args: &[String]) {
+    let opts = match parse_tune_args(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("error: {}\n", msg);
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    println!(
+        "tune: target {} ms per hash, memory ceiling {} MiB, p=1 (each step is the median of {} timed hashes)",
+        opts.target.as_millis(),
+        opts.ceiling_kib / 1024,
+        engine::tune::TIMINGS_PER_PROBE
+    );
+    let rec = match engine::tune::recommend(opts.target, opts.ceiling_kib, engine::tune::real_timer) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: tuning failed ({:?}); nothing was read or changed.", e);
+            std::process::exit(1);
+        }
+    };
+    for probe in &rec.probes {
+        let p = probe.params;
+        let verdict = if probe.time <= opts.target { "within target" } else { "over target" };
+        println!("  m={:>6} KiB t={:>2} p={}: {:>8.1?}  {}", p.m_kib(), p.t(), p.p(), probe.time, verdict);
+    }
+    let p = rec.params;
+    println!("recommended: m={} t={} p={} (~{} ms per hash here)", p.m_kib(), p.t(), p.p(), rec.time.as_millis());
+    if rec.slower_than_target {
+        println!("  note: even the OWASP floor is slower than the target here; the floor is still the minimum.");
+    }
+    println!("Nothing was read or changed.");
+}
+
 fn print_usage() {
     println!("Usage:");
     println!("  cargo run                                  launch the interactive menu (default)");
@@ -383,6 +455,9 @@ fn print_usage() {
     println!("  cargo run -- export [--count N] [--dir DIR] write John/hashcat hash files for the cracking demo");
     println!("      --count N                how many accounts to export (default all)");
     println!("      --dir DIR                output folder under the project (default john_demo)");
+    println!("  cargo run -- tune [--target-ms N] [--max-mib N] recommend Argon2id parameters for this machine (reads and changes nothing)");
+    println!("      --target-ms N            time budget for one hash (default 250)");
+    println!("      --max-mib N              memory ceiling in MiB, 19 to 128 (default 128)");
     println!("  cargo run -- help                          show this message");
     println!();
     println!("Example: cargo run -- inspect user057 --day 7");
@@ -668,11 +743,47 @@ fn main() {
             println!("Password Storage Migration Engine: MD5 -> Argon2id");
             cmd_export(&args[1..]);
         }
+        Some("tune") => cmd_tune(&args[1..]),
         Some("help" | "-h" | "--help") => print_usage(),
         Some(other) => {
             eprintln!("Unknown command '{}'.\n", other);
             print_usage();
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn tune_args_default_to_250_ms_and_128_mib() {
+        let a = parse_tune_args(&[]).unwrap();
+        assert_eq!((a.target, a.ceiling_kib), (Duration::from_millis(250), 131_072));
+        let a = parse_tune_args(&args(&["--target-ms", "500", "--max-mib", "19"])).unwrap();
+        assert_eq!((a.target, a.ceiling_kib), (Duration::from_millis(500), 19_456));
+    }
+
+    #[test]
+    fn tune_rejects_bad_arguments() {
+        for bad in [
+            &["--target-ms", "0"][..],
+            &["--target-ms", "abc"],
+            &["--target-ms", "-5"],
+            &["--target-ms"],
+            &["--max-mib", "0"],
+            &["--max-mib", "18"],
+            &["--max-mib", "129"],
+            &["--max-mib", "1.5"],
+            &["--max-mib"],
+            &["--fast"],
+        ] {
+            assert!(parse_tune_args(&args(bad)).is_err(), "{bad:?}");
         }
     }
 }
