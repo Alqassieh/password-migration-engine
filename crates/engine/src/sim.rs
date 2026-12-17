@@ -217,7 +217,7 @@ pub fn prepare_users() -> Vec<DataUser> {
 pub fn build_engine(users: &[DataUser], policy: Policy) -> Engine {
     let mut e = Engine::new(policy);
     for u in users {
-        e.import_md5_hash(&u.username, &u.md5_hash, 0);
+        e.import_md5_hash(&u.username, &u.md5_hash, 0).expect("in-memory store");
     }
     e
 }
@@ -247,8 +247,8 @@ pub fn simulate(
     let start = Instant::now();
 
     let row = |day: u64, eng: &Engine| {
-        let c = eng.counts();
-        let weak_md5 = users.iter().filter(|u| u.is_weak && eng.state_of(&u.username) == Some(State::Md5)).count();
+        let c = eng.counts().expect("in-memory store");
+        let weak_md5 = users.iter().filter(|u| u.is_weak && eng.state_of(&u.username).expect("in-memory store") == Some(State::Md5)).count();
         println!(
             "  {:>4} | {:>5} | {:>7} | {:>8} | {:>7} | {:>19}",
             day, c.md5, c.wrapped, c.migrated, c.expired, weak_md5
@@ -263,19 +263,19 @@ pub fn simulate(
         if day == deadline_day {
             match strategy {
                 DormantStrategy::Expire => {
-                    eng.expire_dormant(day_start);
+                    eng.expire_dormant(day_start).expect("in-memory store");
                 }
                 DormantStrategy::Wrap => {
-                    eng.wrap_dormant_users(day_start, 14 * DAY);
+                    eng.wrap_dormant_users(day_start, 14 * DAY).expect("in-memory store");
                 }
             }
         }
         for u in users {
             if rng.f64() < u.tier.daily_login_prob() {
                 let now = day_start + rng.next() % DAY;
-                match eng.login(&u.username, &u.password, &u.ip, now) {
+                match eng.login(&u.username, &u.password, &u.ip, now).expect("in-memory store") {
                     LoginOutcome::PasswordResetRequired => {
-                        eng.reset_password(&u.username, &u.password, now);
+                        eng.reset_password(&u.username, &u.password, now).expect("in-memory store");
                         resets += 1;
                     }
                     LoginOutcome::Success { .. } => ok_logins += 1,

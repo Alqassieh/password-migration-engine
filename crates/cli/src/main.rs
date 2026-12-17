@@ -1,6 +1,7 @@
 use engine::auth::Engine;
 use engine::kdf::{md5_hex, preview, OWASP, SIM_FAST};
 use engine::policy::{DormantStrategy, LoginOutcome, Policy, State};
+use engine::store::StoreError;
 use engine::sim::{build_engine, data_path, prepare_users, simulate, DataUser, Rng, Tier, CRED_CSV, DAY, DB_CSV};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -22,40 +23,70 @@ fn show(label: &str, out: &LoginOutcome, now: u64) {
     println!("      notice: {}", out.notice(now));
 }
 
+/// One-shot commands stop when the account store fails, instead of showing a login result.
+fn or_exit<T>(r: Result<T, StoreError>) -> T {
+    r.unwrap_or_else(|e| {
+        eprintln!("error: {}; stopping.", e);
+        std::process::exit(1)
+    })
+}
+
+/// In the interactive menu, a store failure is reported and the menu carries on.
+fn report_store_error(e: StoreError) {
+    println!("  Storage error: {}. Please try again.", e);
+}
+
+/// Unwraps a store result inside the menu loop. On failure it reports the error, then runs
+/// `continue` (back to the menu), or the control-flow keyword given as the second argument.
+macro_rules! or_menu {
+    ($r:expr) => {
+        or_menu!($r, continue)
+    };
+    ($r:expr, $flow:tt) => {
+        match $r {
+            Ok(v) => v,
+            Err(e) => {
+                report_store_error(e);
+                $flow;
+            }
+        }
+    };
+}
+
 /// Demonstrates single-user rehash-on-next-login, exponential backoff, and per-IP rate limiting.
 fn demo_single_user(users: &[DataUser]) {
     let u = &users[0];
     println!("\n=== 1. Single-user inspection: {} (OWASP params {:?}) ===", u.username, OWASP);
     let mut e = Engine::new(Policy::new(OWASP, DormantStrategy::Expire, 10_000));
-    e.import_md5_hash(&u.username, &u.md5_hash, 0);
+    or_exit(e.import_md5_hash(&u.username, &u.md5_hash, 0));
     let home = "198.51.100.7";
     let attacker = "203.0.113.9";
 
-    e.inspect_user(&u.username, "wrong-guess", home, 100);
-    let out = e.login(&u.username, &u.password, home, 101);
+    or_exit(e.inspect_user(&u.username, "wrong-guess", home, 100));
+    let out = or_exit(e.login(&u.username, &u.password, home, 101));
     show("correct pw inside delay (t=101)", &out, 101);
-    e.inspect_user(&u.username, &u.password, home, 103);
-    println!("  stored: {}", preview(&e.hash_of(&u.username).expect("known user")));
-    e.inspect_user(&u.username, "wrong-guess", home, 200);
+    or_exit(e.inspect_user(&u.username, &u.password, home, 103));
+    println!("  stored: {}", preview(&or_exit(e.hash_of(&u.username)).expect("known user")));
+    or_exit(e.inspect_user(&u.username, "wrong-guess", home, 200));
 
     println!("  -- escalating per-account delay (2^failures seconds) --");
     let mut now = 202;
     for _ in 0..3 {
-        if let LoginOutcome::InvalidCredentials { retry_at } = e.login(&u.username, "bad", home, now) {
+        if let LoginOutcome::InvalidCredentials { retry_at } = or_exit(e.login(&u.username, "bad", home, now)) {
             println!("  failed at t={} -> next attempt allowed at t={} (+{}s)", now, retry_at, retry_at - now);
             now = retry_at;
         }
     }
-    let out = e.login(&u.username, &u.password, home, now);
+    let out = or_exit(e.login(&u.username, &u.password, home, now));
     show("legit user after waiting", &out, now);
 
     println!("  -- per-IP throttle: attacker sprays 10 attempts --");
     for i in 0..10u64 {
         let t = 1000 + i;
-        let out = e.login(&format!("victim{}", i), "123456", attacker, t);
+        let out = or_exit(e.login(&format!("victim{}", i), "123456", attacker, t));
         println!("  t={} {:?}", t, out);
     }
-    let out = e.login(&u.username, &u.password, home, 1010);
+    let out = or_exit(e.login(&u.username, &u.password, home, 1010));
     show("legit IP unaffected (t=1010)", &out, 1010);
 }
 
@@ -69,19 +100,19 @@ fn demo_dormant(users: &[DataUser]) {
 
     println!("\n-- Option A: expire / purge --");
     let mut a = Engine::new(Policy::new(OWASP, DormantStrategy::Expire, deadline));
-    a.import_md5_hash(&u.username, &u.md5_hash, 0);
-    println!("  expired {} account(s)", a.expire_dormant(2_000));
-    a.inspect_user(&u.username, &u.password, ip, 2_001);
-    a.reset_password(&u.username, "new-pw-123", 2_002);
-    a.inspect_user(&u.username, "new-pw-123", ip, 2_003);
+    or_exit(a.import_md5_hash(&u.username, &u.md5_hash, 0));
+    println!("  expired {} account(s)", or_exit(a.expire_dormant(2_000)));
+    or_exit(a.inspect_user(&u.username, &u.password, ip, 2_001));
+    or_exit(a.reset_password(&u.username, "new-pw-123", 2_002));
+    or_exit(a.inspect_user(&u.username, "new-pw-123", ip, 2_003));
 
     println!("\n-- Option B: wrap as Argon2id(MD5(pw)) --");
     let mut b = Engine::new(Policy::new(OWASP, DormantStrategy::Wrap, deadline));
-    b.import_md5_hash(&u.username, &u.md5_hash, 0);
-    println!("  wrapped {} account(s)", b.wrap_dormant_users(900, 500));
-    println!("  raw MD5 still present at rest? {}", b.hash_of(&u.username).as_deref() == Some(u.md5_hash.as_str()));
-    b.inspect_user(&u.username, "wrong-pw", ip, 2_000);
-    b.inspect_user(&u.username, &u.password, ip, 2_100);
+    or_exit(b.import_md5_hash(&u.username, &u.md5_hash, 0));
+    println!("  wrapped {} account(s)", or_exit(b.wrap_dormant_users(900, 500)));
+    println!("  raw MD5 still present at rest? {}", or_exit(b.hash_of(&u.username)).as_deref() == Some(u.md5_hash.as_str()));
+    or_exit(b.inspect_user(&u.username, "wrong-pw", ip, 2_000));
+    or_exit(b.inspect_user(&u.username, &u.password, ip, 2_100));
 }
 
 /// Runs the 30-day simulation across the full CSV dataset and prints before/after hashcat slices.
@@ -129,14 +160,14 @@ fn demo_simulation(users: &[DataUser]) {
     let sample = &users[..k];
     let mut mini = build_engine(sample, Policy::new(OWASP, DormantStrategy::Wrap, 1_000_000));
     println!("\n--- BEFORE migration ---");
-    mini.export_hash_slice(3);
+    or_exit(mini.export_hash_slice(3));
     let half = k / 2;
     for u in &sample[..half] {
-        mini.login(&u.username, &u.password, &u.ip, 10);
+        or_exit(mini.login(&u.username, &u.password, &u.ip, 10));
     }
-    mini.wrap_dormant_users(10, 5);
+    or_exit(mini.wrap_dormant_users(10, 5));
     println!("\n--- AFTER migration ---");
-    mini.export_hash_slice(3);
+    or_exit(mini.export_hash_slice(3));
 }
 
 // ---------- Command-line interface ----------
@@ -217,7 +248,7 @@ fn cmd_inspect(args: &[String]) {
         println!("  advancing the login simulation {} day(s) at OWASP params (this can take several seconds)...", opts.day);
         simulate("", &users, opts.strategy, OWASP, opts.day, DEADLINE_DAY, &[], 42, false)
     };
-    let c = eng.counts();
+    let c = or_exit(eng.counts());
     println!(
         "  table now: md5 {} | wrapped {} | migrated {} | expired {}",
         c.md5, c.wrapped, c.migrated, c.expired
@@ -240,7 +271,7 @@ fn cmd_inspect(args: &[String]) {
             break;
         }
         let now = base + clock.elapsed().as_secs();
-        eng.inspect_user(&target.username, password, &target.ip, now);
+        or_exit(eng.inspect_user(&target.username, password, &target.ip, now));
     }
 }
 
@@ -311,12 +342,12 @@ fn cmd_export(args: &[String]) {
     let mut eng = build_engine(slice, Policy::new(OWASP, DormantStrategy::Wrap, u64::MAX / 2));
     println!("  migrating {} accounts via rehash-on-login at OWASP params (a few seconds)...", n);
     for (i, u) in slice.iter().enumerate() {
-        eng.login(&u.username, &u.password, &u.ip, 1 + i as u64);
+        or_exit(eng.login(&u.username, &u.password, &u.ip, 1 + i as u64));
     }
     let argon_path = dir.join("argon2_slice.txt");
     let mut argon_file = BufWriter::new(File::create(&argon_path).expect("create argon2_slice.txt"));
     for u in slice {
-        let stored = eng.hash_of(&u.username).expect("known user");
+        let stored = or_exit(eng.hash_of(&u.username)).expect("known user");
         writeln!(argon_file, "{}:{}", u.username, stored).expect("write argon2 line");
     }
     argon_file.flush().ok();
@@ -440,15 +471,15 @@ fn crack_argon2(targets: &[(String, String)], wordlist: &[String], budget: Durat
 
 /// Menu option: pick up to 20 accounts still on MD5, crack them, migrate them to Argon2id via the
 /// real rehash-on-login path, then run the same dictionary attack again and show the before/after.
-fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[String], rng: &mut Rng, budget_secs: u64) {
+fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[String], rng: &mut Rng, budget_secs: u64) -> Result<(), StoreError> {
     if wordlist.is_empty() {
         println!("  (no wordlist loaded - cannot run the crack demo)");
-        return;
+        return Ok(());
     }
-    let md5_names = eng.usernames_in_state(State::Md5);
+    let md5_names = eng.usernames_in_state(State::Md5)?;
     if md5_names.is_empty() {
         println!("  No un-migrated (MD5) accounts left to attack.");
-        return;
+        return Ok(());
     }
     let want = 20.min(md5_names.len());
     // Partial Fisher-Yates shuffle to pick `want` distinct accounts at random.
@@ -464,8 +495,8 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
     println!("\n  Picked {} accounts still on unsalted MD5 ({} weak / {} strong).", want, weak, want - weak);
 
     // BEFORE: attack the MD5 hashes.
-    let stored_hash = |eng: &Engine, n: &String| (n.clone(), eng.hash_of(n).expect("known user").to_string());
-    let md5_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect();
+    let stored_hash = |eng: &Engine, n: &String| eng.hash_of(n).map(|h| (n.clone(), h.expect("known user")));
+    let md5_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect::<Result<_, _>>()?;
     println!("\n  [1] Dictionary attack on the UNSALTED MD5 hashes ({} words)...", wordlist.len());
     let (md5_cracked, md5_time, md5_tries) = crack_md5(&md5_targets, wordlist);
     let md5_rate = md5_tries as f64 / md5_time.as_secs_f64().max(1e-9);
@@ -482,15 +513,15 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
     let mut t = 1u64;
     for n in &chosen {
         if let Some(d) = dmap.get(n.as_str()) {
-            eng.login(&d.username, &d.password, &d.ip, t);
+            eng.login(&d.username, &d.password, &d.ip, t)?;
             t += 1;
         }
     }
-    let migrated = chosen.iter().filter(|n| eng.state_of(n) == Some(State::Migrated)).count();
+    let migrated = chosen.iter().map(|n| eng.state_of(n)).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|s| *s == Some(State::Migrated)).count();
     println!("      {} now stored as Argon2id, each with its own salt.", migrated);
 
     // AFTER: attack the same accounts' Argon2id hashes with the same dictionary.
-    let argon_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect();
+    let argon_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect::<Result<_, _>>()?;
     println!("\n  [3] Same dictionary against the Argon2id hashes (budget {}s)...", budget_secs);
     let (a_cracked, a_time, a_tries) = crack_argon2(&argon_targets, wordlist, Duration::from_secs(budget_secs));
     let a_rate = a_tries as f64 / a_time.as_secs_f64().max(1e-9);
@@ -506,6 +537,7 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
     }
     println!("    Migration turns an instant break of every weak account into slow, per-account work;");
     println!("    the strong passwords never fall to the dictionary in either case.");
+    Ok(())
 }
 
 /// Interactive menu: one in-memory table the operator drives. Accounts start on MD5 and migrate only
@@ -518,11 +550,13 @@ fn interactive() {
     let mut rng = Rng(0xDEAD_BEEF_1234_5678);
     let dmap: HashMap<&str, &DataUser> = users.iter().map(|u| (u.username.as_str(), u)).collect();
     let clock = Instant::now();
-    println!("Loaded {} accounts, all starting as unsalted MD5.", eng.user_count());
+    println!("Loaded {} accounts, all starting as unsalted MD5.", or_exit(eng.user_count()));
 
     loop {
-        let c = eng.counts();
-        println!("\n--- Menu  [md5 {} | migrated {} | wrapped {} | expired {}] ---", c.md5, c.migrated, c.wrapped, c.expired);
+        match eng.counts() {
+            Ok(c) => println!("\n--- Menu  [md5 {} | migrated {} | wrapped {} | expired {}] ---", c.md5, c.migrated, c.wrapped, c.expired),
+            Err(e) => println!("\n--- Menu  [storage error: {}] ---", e),
+        }
         println!("  1) Inspect a user (state + stored hash)");
         println!("  2) Log in as a user (watch that one account migrate)");
         println!("  3) Show migration stats");
@@ -537,7 +571,7 @@ fn interactive() {
         match choice.as_str() {
             "1" => {
                 if let Some(name) = prompt("  username: ") {
-                    match (eng.state_of(&name), eng.hash_of(&name)) {
+                    match (or_menu!(eng.state_of(&name)), or_menu!(eng.hash_of(&name))) {
                         (Some(state), Some(hash)) => println!("  {} state={} hash={}", name, state.label(), preview(&hash)),
                         _ => println!("  no such user '{}'", name),
                     }
@@ -552,29 +586,29 @@ fn interactive() {
                     Some(s) => s,
                     None => continue,
                 };
-                let Some(state_before) = eng.state_of(&name) else {
+                let Some(state_before) = or_menu!(eng.state_of(&name)) else {
                     println!("  no such user '{}'", name);
                     continue;
                 };
                 let before = state_before.label();
                 let ip = dmap.get(name.as_str()).map(|d| d.ip.clone()).unwrap_or_else(|| "203.0.113.1".to_string());
                 let now = clock.elapsed().as_secs();
-                let out = eng.login(&name, &pw, &ip, now);
+                let out = or_menu!(eng.login(&name, &pw, &ip, now));
                 println!("  before: {}", before);
                 println!("  result: {}", out.notice(now));
-                println!("  after:  {}", eng.state_of(&name).expect("known user").label());
+                println!("  after:  {}", or_menu!(eng.state_of(&name)).expect("known user").label());
             }
             "3" => {
-                let c = eng.counts();
-                let weak_md5 = users.iter().filter(|u| u.is_weak && eng.state_of(&u.username) == Some(State::Md5)).count();
+                let c = or_menu!(eng.counts());
+                let weak_md5 = or_menu!(users.iter().filter(|u| u.is_weak).map(|u| eng.state_of(&u.username)).collect::<Result<Vec<_>, _>>()).into_iter().filter(|s| *s == Some(State::Md5)).count();
                 println!("  md5 {} | wrapped {} | migrated {} | expired {}", c.md5, c.wrapped, c.migrated, c.expired);
                 println!("  weak passwords still stored as crackable MD5: {}", weak_md5);
             }
             "4" => {
                 let now = DEADLINE_DAY * DAY + 1;
                 match prompt("  expire or wrap? ").as_deref() {
-                    Some("expire") => println!("  expired {} dormant MD5 account(s) (next login forces a reset).", eng.expire_dormant(now)),
-                    Some("wrap") => println!("  wrapped {} dormant MD5 account(s) as Argon2id(MD5(pw)).", eng.wrap_dormant_users(now, 0)),
+                    Some("expire") => println!("  expired {} dormant MD5 account(s) (next login forces a reset).", or_menu!(eng.expire_dormant(now))),
+                    Some("wrap") => println!("  wrapped {} dormant MD5 account(s) as Argon2id(MD5(pw)).", or_menu!(eng.wrap_dormant_users(now, 0))),
                     _ => println!("  type 'expire' or 'wrap'"),
                 }
             }
@@ -583,14 +617,14 @@ fn interactive() {
                     Some(s) => s,
                     None => continue,
                 };
-                if eng.state_of(&name).is_none() {
+                if or_menu!(eng.state_of(&name)).is_none() {
                     println!("  no such user '{}'", name);
                     continue;
                 }
                 let ip = dmap.get(name.as_str()).map(|d| d.ip.clone()).unwrap_or_else(|| "203.0.113.9".to_string());
                 let mut now = clock.elapsed().as_secs() + 1;
                 for _ in 0..5 {
-                    match eng.login(&name, "wrong-guess", &ip, now) {
+                    match or_menu!(eng.login(&name, "wrong-guess", &ip, now), break) {
                         LoginOutcome::InvalidCredentials { retry_at } => {
                             println!("  failed at t={} -> next attempt allowed at t={} (+{}s)", now, retry_at, retry_at.saturating_sub(now));
                             now = retry_at;
@@ -603,7 +637,7 @@ fn interactive() {
                     }
                 }
             }
-            "6" => menu_crack_comparison(&mut eng, &users, &wordlist, &mut rng, 8),
+            "6" => or_menu!(menu_crack_comparison(&mut eng, &users, &wordlist, &mut rng, 8)),
             "7" | "q" | "quit" | "exit" => {
                 println!("bye");
                 break;
