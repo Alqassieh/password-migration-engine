@@ -24,6 +24,15 @@ struct IpRecord {
     next_allowed: u64,
 }
 
+/// What `import_md5_hash` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// A new account was created in the `Md5` state.
+    Imported,
+    /// An account with this name already exists; it was left exactly as it was.
+    AlreadyExists,
+}
+
 #[derive(Default)]
 pub struct Counts {
     pub md5: usize,
@@ -138,22 +147,27 @@ impl<S: Store> Engine<S> {
     /// Exclusive admin operation: it must not run while logins are in flight, in this process or in any other
     /// process sharing the database.
     ///
-    /// Writes an `AccountImported` audit event in the same store call. This method has no `now`, so the event's
-    /// timestamp is `last_login` as given; the event id, not its timestamp, gives the true order of imports.
-    /// The event records the account's previous state (None for a new account), so a re-import is visible.
-    pub fn import_md5_hash(&mut self, name: &str, existing_md5_hash: &str, last_login: u64) -> Result<(), StoreError> {
-        let before = self.store.get_user(name)?.map(|u| u.state);
-        self.store.put_user_audited(
-            name,
-            UserRecord {
-                hash: existing_md5_hash.to_lowercase(),
-                state: State::Md5,
-                failures: 0,
-                next_allowed: 0,
-                last_login,
-            },
-            AuditEvent::new(last_login, name, None, AuditKind::AccountImported, before),
-        )
+    /// Never overwrites: if the name already exists, in any state, nothing is written, no event is stored, and
+    /// the result is `AlreadyExists`. The check and the insert are one atomic store call, so a concurrent import
+    /// of the same name cannot slip in between.
+    ///
+    /// A new account gets an `AccountImported` audit event (state before: none) in the same store call. This
+    /// method has no `now`, so the event's timestamp is `last_login` as given; the event id, not its timestamp,
+    /// gives the true order of imports.
+    pub fn import_md5_hash(&mut self, name: &str, existing_md5_hash: &str, last_login: u64) -> Result<ImportOutcome, StoreError> {
+        let user = UserRecord {
+            hash: existing_md5_hash.to_lowercase(),
+            state: State::Md5,
+            failures: 0,
+            next_allowed: 0,
+            last_login,
+        };
+        let event = AuditEvent::new(last_login, name, None, AuditKind::AccountImported, None);
+        if self.store.insert_user_audited_if_absent(name, user, event)? {
+            Ok(ImportOutcome::Imported)
+        } else {
+            Ok(ImportOutcome::AlreadyExists)
+        }
     }
 
     /// Returns the current migration state of a given user.
@@ -798,14 +812,16 @@ mod tests {
     }
 
     // ---------- import ----------
-    /// Surprising: importing an existing username silently replaces a migrated account with MD5.
+    /// Importing an existing username is refused and leaves the account as it was.
     #[test]
-    fn reimport_downgrades_a_migrated_account() {
+    fn reimport_does_not_downgrade_a_migrated_account() {
         let mut e = engine_with(DormantStrategy::Wrap, &["alice"]);
         e.login("alice", PW, IP, 100).unwrap();
-        e.import_md5_hash("alice", &md5_hex("other"), 200).unwrap();
-        assert_eq!(e.state_of("alice").unwrap(), Some(State::Md5));
-        assert_eq!(hash(&e, "alice"), md5_hex("other"));
+        let events_before = e.store.audit_count().unwrap();
+        assert_eq!(e.import_md5_hash("alice", &md5_hex("other"), 200).unwrap(), ImportOutcome::AlreadyExists);
+        assert_eq!(e.state_of("alice").unwrap(), Some(State::Migrated));
+        assert!(SIM_FAST.verify(PW, &hash(&e, "alice")));
+        assert_eq!(e.store.audit_count().unwrap(), events_before);
     }
 
     // ---------- store failures (test-only store double) ----------
@@ -1131,21 +1147,21 @@ mod tests {
         assert_eq!(e.store.audit_count().unwrap(), n);
     }
 
-    /// The re-import downgrade (a known weakness, not fixed here) is visible: the event keeps the prior state.
+    /// A new account's import is audited; a refused re-import changes nothing and writes no event.
     #[test]
-    fn audit_import_events_record_the_previous_state() {
+    fn audit_import_writes_one_event_and_a_refusal_writes_none() {
         let mut e = engine_with(DormantStrategy::Wrap, &[]);
         e.import_md5_hash("alice", &md5_hex(PW), 7).unwrap();
         e.login("alice", PW, IP, 100).unwrap();
-        e.import_md5_hash("alice", &md5_hex("other"), 200).unwrap();
+        assert_eq!(e.import_md5_hash("alice", &md5_hex("other"), 200).unwrap(), ImportOutcome::AlreadyExists);
         assert_eq!(
             events(&e),
             [
                 ev(7, "alice", None, AuditKind::AccountImported, None),
                 ev(100, "alice", Some(IP), AuditKind::LoginMigrated, Some(State::Md5)),
-                ev(200, "alice", None, AuditKind::AccountImported, Some(State::Migrated)),
             ]
         );
+        assert_eq!(e.store.audit_count().unwrap(), 2);
     }
 
     #[test]
@@ -1417,7 +1433,13 @@ mod tests {
     fn strict_audit_failure_on_reset_and_import_changes_nothing() {
         let mut e = failing_engine(DormantStrategy::Wrap, &["alice"]);
         assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.reset_password("alice", "new-pw", 100));
-        assert_audit_failure_changes_nothing(&mut e, &["alice"], |e| e.import_md5_hash("alice", &md5_hex("x"), 200));
+        let before = snapshot(&e, "alice");
+        let events_before = e.store.inner.audit_count().unwrap();
+        e.store.fail_audit.set(true);
+        assert_eq!(e.import_md5_hash("alice", &md5_hex("x"), 200), Ok(ImportOutcome::AlreadyExists));
+        e.store.fail_audit.set(false);
+        assert_eq!(snapshot(&e, "alice"), before);
+        assert_eq!(e.store.inner.audit_count().unwrap(), events_before);
         assert_audit_failure_changes_nothing(&mut e, &["new"], |e| e.import_md5_hash("new", &md5_hex("x"), 300));
     }
 

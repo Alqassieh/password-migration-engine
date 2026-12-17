@@ -4,7 +4,7 @@
 //! writer's change lands between that read and the login's compare-and-swap write. Multi-threaded tests share one
 //! `&Engine` across `std::thread::scope` threads.
 
-use crate::auth::Engine;
+use crate::auth::{Engine, ImportOutcome};
 use crate::kdf::{md5_hex, SIM_FAST};
 use crate::policy::{DormantStrategy, LoginOutcome, Policy, Scope, State};
 use crate::sqlite_store::SqliteStore;
@@ -659,4 +659,84 @@ fn admission_cap_holds_under_parallel_logins() {
     assert!(e.store().max_active.load(Ordering::SeqCst) <= 2);
     assert_eq!(e.gate().in_flight(), 0);
     assert_eq!(e.store().audit_count().unwrap(), completed);
+}
+
+// ---------- Checkpoint 3: import never overwrites ----------
+
+on_both_stores!(import_refuses_to_overwrite_an_account_in_any_state, import_creates_a_new_account);
+
+/// Re-importing a Migrated, Wrapped, Expired or MD5 account is refused: the record and the audit log are untouched.
+fn import_refuses_to_overwrite_an_account_in_any_state<S: Store>(store: S) {
+    let mut e = Engine::with_store(policy(DormantStrategy::Expire), store);
+    e.import_md5_hash("migr", &md5_hex(PW), 1_000).unwrap();
+    e.import_md5_hash("wally", &md5_hex(PW), 0).unwrap();
+    e.import_md5_hash("alice", &md5_hex(PW), 1_000).unwrap();
+    assert_eq!(e.wrap_dormant_users(1_000, 500).unwrap(), 1);
+    e.login("migr", PW, IP, 1_001).unwrap();
+    e.import_md5_hash("exp", &md5_hex(PW), 1_000).unwrap();
+    assert_eq!(e.login("exp", PW, IP, DEADLINE).unwrap(), LoginOutcome::PasswordResetRequired);
+    for (name, state) in [("migr", State::Migrated), ("wally", State::WrappedMd5), ("exp", State::Expired), ("alice", State::Md5)] {
+        let before = record(e.store(), name);
+        assert_eq!(before.state, state);
+        let events_before = e.store().audit_count().unwrap();
+        assert_eq!(e.import_md5_hash(name, &md5_hex("other"), 5).unwrap(), ImportOutcome::AlreadyExists, "{name}");
+        assert!(record(e.store(), name) == before, "{name} was changed");
+        assert_eq!(e.store().audit_count().unwrap(), events_before, "{name}");
+    }
+}
+
+fn import_creates_a_new_account<S: Store>(store: S) {
+    let mut e = Engine::with_store(policy(DormantStrategy::Wrap), store);
+    let upper = md5_hex(PW).to_uppercase();
+    assert_eq!(e.import_md5_hash("newbie", &upper, 42).unwrap(), ImportOutcome::Imported);
+    let u = record(e.store(), "newbie");
+    assert_eq!((u.state, u.hash.as_str(), u.failures, u.next_allowed, u.last_login), (State::Md5, md5_hex(PW).as_str(), 0, 0, 42));
+    assert_eq!(events(e.store()), [ev(42, "newbie", None, AuditKind::AccountImported, None)]);
+    assert_eq!(e.login("newbie", PW, IP, 100).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::Md5 });
+}
+
+/// 8 engines (one per thread, sharing one store) import the same new name at once: exactly one creates it.
+fn assert_parallel_imports_create_once<X: Store + Send, C: Store>(engines: Vec<Engine<X>>, check: &C, label: &str) {
+    assert_eq!(engines.len(), THREADS);
+    let barrier = Barrier::new(THREADS);
+    let start = Instant::now();
+    let results: Vec<Result<ImportOutcome, StoreError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = engines
+            .into_iter()
+            .enumerate()
+            .map(|(t, mut e)| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    e.import_md5_hash("newbie", &md5_hex(&format!("pw{t}")), t as u64)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    eprintln!("{label}: {:.2?}", start.elapsed());
+    let imported = results.iter().filter(|r| **r == Ok(ImportOutcome::Imported)).count();
+    let refused = results.iter().filter(|r| **r == Ok(ImportOutcome::AlreadyExists)).count();
+    assert_eq!((imported, refused), (1, THREADS - 1), "{results:?}");
+    assert_eq!(count_for(check, "newbie", AuditKind::AccountImported), 1);
+    assert_eq!(check.audit_count().unwrap(), 1);
+    // The stored hash and timestamp are those of the one import that won.
+    let winner = results.iter().position(|r| *r == Ok(ImportOutcome::Imported)).unwrap();
+    let u = record(check, "newbie");
+    assert_eq!((u.hash, u.last_login), (md5_hex(&format!("pw{winner}")), winner as u64));
+}
+
+#[test]
+fn parallel_imports_of_one_name_on_memory_store() {
+    let store = crate::store::MemoryStore::default();
+    let engines = (0..THREADS).map(|_| Engine::with_store(policy(DormantStrategy::Wrap), &store)).collect();
+    assert_parallel_imports_create_once(engines, &store, "parallel_imports_of_one_name_on_memory_store");
+}
+
+#[test]
+fn parallel_imports_of_one_name_on_sqlite_store() {
+    let db = TempDb::new("parallel-import");
+    // One connection per engine, opened one after another before any thread starts.
+    let engines = (0..THREADS).map(|_| Engine::with_store(policy(DormantStrategy::Wrap), db.open())).collect();
+    assert_parallel_imports_create_once(engines, &db.open(), "parallel_imports_of_one_name_on_sqlite_store");
 }
