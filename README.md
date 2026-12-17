@@ -1,64 +1,150 @@
-## Success case — run the secure system
+# Password Migration Engine
 
-```
-cargo run
-```
+A Rust engine that moves a legacy table of unsalted MD5 password hashes to Argon2id on each user's next correct login, without forcing password resets.
 
-This opens an interactive menu over a table of 2500 accounts, all starting as unsalted MD5.
-Walk through the secure migration:
+<!-- TODO: Origins/attribution: waiting for the repo owner -->
 
-1. Inspect a specific user's state and stored hash - This shows whether an account has been migrated
-2. Log in as a specific user with the password found in sim_credentials.csv as plaintext - this manually migrates a user
-3. Shows the migration status for all users
-4. Runs the expiration feature that expires or wraps the stored md5 hashes
-5. Rate-limit demo: repeated failed logins against one account make the required wait before the next attempt double each time (2s, 4s, 8s, ...); the system also throttles by IP after several failed attempts from the same address.
+## Why it matters
 
+Many old systems still store fast, unsalted hashes. If that table leaks, an attacker can test a whole wordlist against every account at once. Forcing every user to reset is disruptive, so the usual fix is to upgrade each hash when the user next proves they know the password. This repository implements that upgrade path and tests its security properties, including the parts that are easy to get wrong: timing, races and planted data.
 
-## Failure case — run the attack
+## The problem
 
-The attack is an offline dictionary attack on the password table, run **before vs after** migration.
+You start with a table of 2500 accounts stored as `md5(password)`. You may not know the passwords. You can only upgrade a hash when a user logs in with the right one, and some users never come back. Meanwhile, the login path must not reveal which usernames exist. It must not let two parallel logins corrupt each other, and it must not let a planted hash make the server run Argon2 with absurd parameters. The engine handles all four account states (`md5`, `wrapped`, `migrated`, `expired`) behind one `login()` call.
 
-**Quick, in-program (no external tools):**
+## Architecture
 
-
-cargo run    →  choose option 6 (crack comparison)
-
-It takes 20 still-MD5 accounts, cracks their MD5 instantly, migrates them to Argon2id, re-runs the
-same attack, and prints the before/after.
-
-**With the real tool, John the Ripper (the authoritative test):**
-
-First write the hash files the attacker would work from:
-
-```
-cargo run -- export
+```mermaid
+flowchart LR
+    CLI["CLI: demo, menu, inspect, export, tune"] --> Login
+    subgraph engine["engine crate"]
+        Login["Engine::login: admission gate, IP and account throttles, compare-and-swap"]
+        Kdf["kdf: Argon2id, strict PHC parser, legacy MD5 check"]
+        Policy["policy: account states, PublicOutcome"]
+        Login --> Kdf
+        Login --> Policy
+    end
+    Login --> Store["Store trait"]
+    Store --> Mem["MemoryStore"]
+    Store --> Sql["SqliteStore: schema v3, WAL, append-only audit table"]
 ```
 
-Expected: MD5 gives up all ~1000 weak passwords in under a second; Argon2id yields almost nothing in a
-minute. A saved run is in `john_results/`.
+- **The CLI:** the `crates/cli` binary (`password-migration`) is a demo and admin tool. It is not a network service.
+- **The engine:** `crates/engine` holds the logic.
+- **The stores:** every state change and its audit event are written in one transaction (SQLite) or under one lock (memory).
 
-## How the mechanism and attack are implemented
+## Quick start
 
-**The migration mechanism** (`crates/engine/src/`):
+Needs a Rust toolchain. There are no other dependencies at run time.
 
-- Each account carries a state: `md5`, `wrapped`, `migrated`, or `expired`.
-- On login (`login()`), a still-`md5` account is verified against its MD5 hash with a
-  constant-time comparison. On success the password is immediately re-hashed with Argon2id —
-  a fresh per-user salt, OWASP parameters (19 MiB memory, 2 iterations, 1 lane), stored as a
-  self-describing PHC string — and the old MD5 value is overwritten. A wrong guess never
-  migrates. An already-`migrated` account verifies directly against Argon2id.
-- Users who never log in are handled at a migration deadline by one of two strategies that you choose at runtime. Option A (expire) deletes the stored MD5 hash and forces a password reset on the next login; 
-  Option B (wrap) re-stores it as `Argon2id(MD5(password))` so no fast hash is left at rest. You pick between them in the menu's option 4, which prompts `expire or wrap?`
-- Online guessing is slowed by a per-account escalating backoff (doubling, capped at an hour) and
-  a per-IP throttle after five failures.
+```sh
+cargo test --workspace --locked                  # the full test suite (212 tests)
+cargo run -- demo                                # three scripted demos: one user, dormant accounts, a 30-day simulation
+cargo run                                        # interactive menu over 2500 synthetic accounts (option 7 quits)
+cargo run -- inspect user0003 --day 7            # one account's state after 7 simulated days, then a live login
+cargo run --release -- tune                      # recommends Argon2id parameters for this machine; reads and changes nothing
+cargo run --release -- export --db john_demo/accounts.db --count 50   # NEW SQLite file, real logins, hash slices
+cargo run -- help                                # every command and option
+```
 
-**The attack** (offline dictionary / wordlist):
+- **Data:** the synthetic accounts and their plaintext passwords are in `user_table.csv` and `sim_credentials.csv` (simulation only).
+- **`export`:** refuses an existing database file. Without `--count` it exports all 2500 accounts, which took 64.7 s in the measured run.
+- **The offline-attack measurement:** reproduce it with [docs/evidence/commands.txt](docs/evidence/commands.txt).
 
-- In-program (`crack_md5` and `crack_argon2` in `crates/cli/src/main.rs`): against MD5 it hashes each wordlist
-  entry once and looks it up against all targets at once — because the hashes are unsalted, one pass
-  hits every account. Against Argon2id it must verify each candidate against every salt separately,
-  at memory-hard cost, under a time budget — which is why it recovers almost nothing.
-- John the Ripper: `cargo run -- export` writes `md5_slice.txt` (the stolen MD5 table) and
-  `argon2_slice.txt` (the same accounts after migration); John attacks each file with
-  `--format=raw-md5` and `--format=argon2` respectively.
+## What is tested, and where
 
+Run any row with `cargo test --workspace --locked <name>`. A name ending in `_` is a prefix that selects several tests.
+
+| Claim | Test name(s) or command | Tests in |
+|---|---|---|
+| A correct login migrates an MD5 or wrapped account to Argon2id; a wrong password never does | `correct_password_migrates_md5_account`, `correct_login_unwraps_to_a_direct_argon2id_hash`, `wrong_password_never_migrates`, `wrong_password_never_migrates_on_disk`, `engine_migration_survives_reopen` | [auth.rs](crates/engine/src/auth.rs), [sqlite_store.rs](crates/engine/src/sqlite_store.rs) |
+| Every login path runs a fixed, tested number of Argon2 operations; a store error after Argon2 work has begun is padded to 2 (operation counts, not wall-clock time) | `cost_row_` (14 tests), `store_failure_before_any_work_is_not_padded`, `failing_store_costs_the_same_for_right_and_wrong_passwords`, `rehash_op_counts_per_path_and_with_a_failing_store` | [auth.rs](crates/engine/src/auth.rs) |
+| The public answer is the same for a wrong password, an unknown user, a locked account and an expired account | `denied_is_identical_for_wrong_password_unknown_user_throttled_and_expired`, `public_outcome_maps_every_path` | [auth.rs](crates/engine/src/auth.rs) |
+| The IP throttle counts an existing account exactly like an unknown name | `locked_account_and_unknown_name_throttle_the_ip_alike`, `expired_account_and_unknown_name_throttle_the_ip_alike`, `unknown_username_is_invalid_and_counts_against_the_ip` | [auth.rs](crates/engine/src/auth.rs) |
+| Hashes with old Argon2 parameters are upgraded only after a correct password, and only once under concurrency | `stale_hash_is_rehashed_on_a_correct_login`, `wrong_guess_on_a_stale_hash_never_rehashes`, `rehash_is_skipped_when_parameters_match`, `parallel_correct_logins_rehash_once_on_`, `race_rehash_` | [concurrency_tests.rs](crates/engine/src/concurrency_tests.rs) |
+| A planted malformed or oversized hash is refused before Argon2 runs (`Err(Corrupt)`, 2 operations), on both stores | `hostile_stored_hashes_are_refused_without_running_argon2`, `hostile_stored_hash_is_corrupt_at_two_ops_and_counts_nothing`, `planted_hostile_hashes_are_refused` | [kdf.rs](crates/engine/src/kdf.rs), [auth.rs](crates/engine/src/auth.rs), [concurrency_tests.rs](crates/engine/src/concurrency_tests.rs) |
+| Parallel logins lose no failure count and migrate an account once | `parallel_logins_on_`, `parallel_logins_across_two_sqlite_connections`, `race_migration_loses_to_another_migration`, `race_login_loses_to_a_password_reset` | [concurrency_tests.rs](crates/engine/src/concurrency_tests.rs) |
+| At most N logins (default 16) run Argon2 at the same time; the rest are shed without any Argon2 work | `admission_cap_holds_under_parallel_logins`, `concurrent_holders_never_exceed_the_capacity`, `shed_at_capacity_zero_costs_nothing_and_touches_no_store` | [admission.rs](crates/engine/src/admission.rs), [concurrency_tests.rs](crates/engine/src/concurrency_tests.rs), [auth.rs](crates/engine/src/auth.rs) |
+| The SQLite audit table rejects UPDATE, DELETE and REPLACE; no audit row contains a password or hash, and no plaintext password reaches the database files | `raw_update_of_audit_rows_fails`, `raw_delete_of_audit_rows_fails`, `upgraded_file_is_still_append_only_and_takes_the_new_kinds`, `audit_never_contains_passwords_or_hashes`, `plaintext_password_never_reaches_the_database_files` | [sqlite_store.rs](crates/engine/src/sqlite_store.rs), [auth.rs](crates/engine/src/auth.rs) |
+| A state change and its audit event are stored together, or neither is | `strict_audit_failure_` (7 tests), `engine_never_uses_unaudited_writes`, `failing_audit_insert_leaves_user_unchanged` | [auth.rs](crates/engine/src/auth.rs), [sqlite_store.rs](crates/engine/src/sqlite_store.rs) |
+| Upgrading a version 2 file keeps every row, id and counter, rolls back fully on failure, and refuses unknown versions | `version_2_file_upgrades_keeping_every_row_id_and_the_counter`, `failed_v2_upgrade_` (3 tests), `versions_4_and_99_are_refused_and_left_alone` | [sqlite_store.rs](crates/engine/src/sqlite_store.rs) |
+| A new database file is readable and writable by its owner only (Unix), and `export --db` never reuses an existing file | `database_file_is_owner_only`, `export_db_file_is_owner_only`, `export_db_refuses_an_existing_file_and_leaves_it_untouched` | [sqlite_store.rs](crates/engine/src/sqlite_store.rs), [main.rs](crates/cli/src/main.rs) |
+| `tune` never recommends less than the OWASP minimum (19 MiB, t=2, p=1) or more than 128 MiB, and its search is bounded | `never_goes_below_the_floor_and_flags_a_slow_machine`, `never_exceeds_the_ceiling_and_raises_t_up_to_10`, `probe_count_is_bounded_for_any_machine_speed`; `cargo run --release -- tune` | [tune.rs](crates/engine/src/tune.rs) |
+| Offline, unsalted MD5 falls to a wordlist almost at once; the same accounts as Argon2id do not within the same time limit | measured, see Results; commands in [commands.txt](docs/evidence/commands.txt) | [results.md](docs/evidence/results.md) |
+
+## Results
+
+**The measurement:**
+- **Machine:** a 2-vCPU AMD EPYC 7763.
+- **Hashes:** 2500 synthetic accounts (1000 weak, 1500 strong), exported from a real SQLite file made with `export --db`.
+- **Wordlist:** `wordlist.txt`, 5000 words.
+- **Order and runs:** MD5 then Argon2id in the same run, with a 60 s limit per stage, 3 runs.
+- **The attacker:** John the Ripper could not be built on this machine (details in [environment.txt](docs/evidence/environment.txt)). The comparison therefore used the project's own single-threaded attacker, not John.
+
+| Measured, this machine | Unsalted MD5 | Argon2id (m=19456 KiB, t=2, p=1, per-user salt) |
+|---|---|---|
+| Accounts cracked within 60 s | 1000 weak + 0 strong (each run) | 0 + 0 (each run) |
+| Wall time | 5.6 / 5.9 / 7.3 ms for the whole list | 60.0 s (limit reached) |
+| Guesses per second | 888,714 / 851,539 / 685,460 | 54.7 / 54.0 / 52.3 |
+
+**Computed from those measurements, not measured:**
+- Each guess costs 13,106 to 16,247 times more against Argon2id than against MD5.
+- Exhausting the list against all 2500 salted hashes would take about 64 hours.
+
+Argon2id cracked nothing in 60 s because it only reached word 2 of the list. The earliest weak password in this data set is word 5. No strong password is in the wordlist, so neither attack can crack one.
+
+**The earlier John run** (`john_results/`): 2026-11-30, John 1.9.0-jumbo with `password.lst` (~1.8 M words), on other hardware, with hashes from the in-memory export, not this SQLite export.
+- **MD5:** 1000/2500 cracked in under 1 s at ~3,096 MC/s.
+- **Argon2id:** 0/2500 in 60 s at ~196 C/s.
+- It was not re-run in this step.
+
+These numbers show relative cost on one machine with synthetic passwords. They are not real-world crack rates. A GPU or a tuned cracker is faster against both formats, and weak passwords remain crackable given enough time.
+
+## Threat model summary
+
+- **Online guessers** get the same answers, and the same IP throttling, for real and unknown accounts. Account backoff and the IP throttle limit guessing within one process.
+- **A thief with a copy of the database** must attack each Argon2id hash separately at memory-hard cost. MD5 accounts that have not migrated yet are still exposed.
+- **Anyone who can write to the database file** can take over an account by planting a hash, or drop the audit triggers. Malformed hashes are refused before Argon2 runs.
+- **Concurrent logins** cannot double-migrate or lose a failure count, and Argon2 work is capped by the admission gate.
+- **Admin operations** are audited but not authenticated. There is no network server yet.
+
+The full model, per attacker, is in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
+## Limitations
+
+These are known and not fixed. Numbered as in the threat model (L16 was withdrawn after a check showed it was wrong); (H) marks items the planned HTTP server phase would address.
+
+- **Online limits:**
+  - L1: a burst of parallel guesses from one IP can pass before the throttle counts them (H).
+  - L3: a hot account under heavy parallel logins can exhaust the 4 compare-and-swap rounds and return a padded error.
+  - L7: logins shed by the admission gate are not audited (H).
+  - L8: IP and admission state are per process and lost on restart (H).
+  - L11: the internal `retry_at` still differs between unknown and known users; only `PublicOutcome` hides it (H: the server would return only `PublicOutcome`).
+- **Timing:**
+  - L6: wrapped hashes with old parameters are not padded, so a wrong guess there costs 1 operation at the old parameters.
+  - L6: a wrong guess on a Migrated account with old parameters can be slower than an unknown user's answer. It is never faster, so it reveals that the hash is stale, not whether the password was right.
+- **Storage and audit:**
+  - L2: the audit log grows without limit; there is no retention or pruning.
+  - L4: one `Mutex<Connection>` per store; there is no connection pool.
+  - L13: anyone with write access to the file can drop the audit triggers.
+  - L14: file permissions are set only when the file is created.
+  - L15: there is no hash chain or signature on audit rows.
+- **Admin:**
+  - L5: admin writes (reset, wrap, expire) are unconditional rather than compare-and-swap, and the admission cap is per process (H for the cap).
+  - L9: admin operations are not authenticated (H).
+- **Code:**
+  - L10: a CLI usage error written into a closed pipe panics (exit 101 instead of 2).
+  - L12: 7 `expect` calls remain in the simulation and 7 in the CLI.
+- **Data and evidence:**
+  - L17: `crack_demo.sh` needs `bc` and a jumbo John. The data, passwords and wordlist are synthetic.
+  - L18: usernames are predictable, and there is no pepper or hardware-protected secret. A stolen file slows the attack on weak passwords but does not stop it.
+  - L19: accounts that never log in stay MD5 until the deadline wraps or expires them. A wrapped hash still falls to a dictionary, at Argon2id cost.
+
+## Roadmap
+
+Planned, not started:
+- An HTTP server with shared throttling and admission state, authenticated admin endpoints, and only `PublicOutcome` in responses.
+- Audit retention and a hash chain over audit rows.
+- A connection pool.
+- A permission check when an existing database file is opened.
+- Removing the remaining `expect` calls and handling broken pipes in the CLI.
