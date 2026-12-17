@@ -1,5 +1,5 @@
 use crate::admission::AdmissionGate;
-use crate::kdf::{backoff, ct_eq, md5_hex, preview};
+use crate::kdf::{backoff, ct_eq, md5_hex, preview, KdfError, Verified};
 use crate::policy::{DormantStrategy, LoginOutcome, Policy, Scope, State};
 use crate::store::{AuditEvent, AuditKind, MemoryStore, Store, StoreError, UserRecord};
 use std::collections::BTreeMap;
@@ -54,8 +54,9 @@ pub struct Engine<S: Store = MemoryStore> {
     /// Every Argon2 computation this engine performs (verify or hash). Crate-private; read by tests.
     argon2_ops: AtomicU64,
     /// An Argon2id hash made once at construction with the policy's parameters. Verifying it spends one real
-    /// check's worth of work on paths that have no real hash to check. Never exposed.
-    dummy_hash: String,
+    /// check's worth of work on paths that have no real hash to check. Never exposed. `None` only if hashing
+    /// failed at construction (unreachable with valid parameters); every login past the gate then fails closed.
+    dummy_hash: Option<String>,
     /// Caps the logins past the IP check; the rest are shed.
     gate: AdmissionGate,
     /// How many logins were shed by the gate.
@@ -82,7 +83,7 @@ impl Engine {
 impl<S: Store> Engine<S> {
     /// Initializes an engine that keeps its user records in the given store.
     pub fn with_store(policy: Policy, store: S) -> Self {
-        let dummy_hash = policy.kdf.hash(DUMMY_SECRET);
+        let dummy_hash = policy.kdf.hash(DUMMY_SECRET).ok();
         let gate = AdmissionGate::new(policy.max_concurrent_logins);
         Self {
             store,
@@ -124,22 +125,35 @@ impl<S: Store> Engine<S> {
         self.ips.lock().map(|ips| ips.get(ip).map_or(0, |r| r.failures)).unwrap_or(0)
     }
 
+    /// Drops the dummy hash, as if it could not be made at construction (tests only).
+    #[cfg(test)]
+    pub(crate) fn without_dummy_hash(mut self) -> Self {
+        self.dummy_hash = None;
+        self
+    }
+
     /// One dummy verify: the same Argon2 work as a real check, result ignored. Counted in `ops`.
-    fn dummy_verify(&self, password: &str, ops: &mut u32) {
+    fn dummy_verify(&self, password: &str, ops: &mut u32) -> Result<(), StoreError> {
+        let dummy = self.dummy_hash.as_deref().ok_or(StoreError::Unavailable)?;
         *ops += 1;
-        let _ = self.kdf_verify(password, &self.dummy_hash);
+        let _ = self.kdf_check(password, dummy);
+        Ok(())
     }
 
-    /// Argon2id verify through the policy's KDF, counted.
-    fn kdf_verify(&self, secret: &str, stored: &str) -> bool {
+    /// Argon2id check through the policy's KDF. Counted only when Argon2 actually ran: an unusable stored hash
+    /// is refused before any Argon2 work.
+    fn kdf_check(&self, secret: &str, stored: &str) -> Result<Verified, KdfError> {
+        let verified = self.policy.kdf.check(secret, stored)?;
         self.argon2_ops.fetch_add(1, Ordering::Relaxed);
-        self.policy.kdf.verify(secret, stored)
+        Ok(verified)
     }
 
-    /// Argon2id hash through the policy's KDF, counted.
-    fn kdf_hash(&self, secret: &str) -> String {
+    /// Argon2id hash through the policy's KDF, counted. A hashing failure (unreachable with valid parameters)
+    /// is reported as `Unavailable`: nothing can be written without the hash.
+    fn kdf_hash(&self, secret: &str) -> Result<String, StoreError> {
+        let hash = self.policy.kdf.hash(secret).map_err(|_| StoreError::Unavailable)?;
         self.argon2_ops.fetch_add(1, Ordering::Relaxed);
-        self.policy.kdf.hash(secret)
+        Ok(hash)
     }
 
     /// Loads an existing legacy MD5 hash into the database in the unmigrated `Md5` state.
@@ -175,9 +189,16 @@ impl<S: Store> Engine<S> {
         Ok(self.store.get_user(name)?.map(|u| u.state))
     }
 
-    /// Returns a copy of the stored hash of a given user (empty once expired).
-    pub fn hash_of(&self, name: &str) -> Result<Option<String>, StoreError> {
+    /// Returns a copy of the stored hash of a given user (empty once expired). Tests only: outside this crate a
+    /// digest can be read only through the explicit admin exports (`export_hashes`, `export_hash_slice`).
+    #[cfg(test)]
+    pub(crate) fn hash_of(&self, name: &str) -> Result<Option<String>, StoreError> {
         Ok(self.store.get_user(name)?.map(|u| u.hash))
+    }
+
+    /// Returns a display form of the user's stored hash that shows no digest character (see `kdf::preview`).
+    pub fn hash_preview(&self, name: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.store.get_user(name)?.map(|u| preview(&u.hash)))
     }
 
     /// Returns the total number of accounts.
@@ -241,30 +262,44 @@ impl<S: Store> Engine<S> {
     ///
     /// Costs exactly one Argon2 operation, except a correct password on a wrapped account (verify, then the
     /// migration hash: 2). An MD5 check is not Argon2, so a wrong MD5 password spends a dummy verify instead.
-    fn verify(&self, password: &str, user: &UserRecord, ops: &mut u32) -> Verdict {
+    ///
+    /// A stored hash that is not usable (malformed, or parameters over `STORED_HASH_LIMITS`) is never run: one
+    /// dummy verify is spent instead and the record is reported `Err(Corrupt)`, which `login` pads to 2 operations.
+    fn verify(&self, password: &str, user: &UserRecord, ops: &mut u32) -> Result<Verdict, StoreError> {
         let ok = match user.state {
             State::Md5 => {
                 let ok = ct_eq(&md5_hex(password), &user.hash);
                 if !ok {
-                    self.dummy_verify(password, ops);
+                    self.dummy_verify(password, ops)?;
                 }
                 ok
             }
-            State::WrappedMd5 => {
-                *ops += 1;
-                self.kdf_verify(&md5_hex(password), &user.hash)
-            }
-            State::Migrated => {
-                *ops += 1;
-                self.kdf_verify(password, &user.hash)
-            }
+            State::WrappedMd5 => self.verify_stored(&md5_hex(password), password, &user.hash, ops)?,
+            State::Migrated => self.verify_stored(password, password, &user.hash, ops)?,
             State::Expired => false,
         };
-        let new_hash = (ok && user.state != State::Migrated).then(|| {
+        let new_hash = if ok && user.state != State::Migrated {
             *ops += 1;
-            self.kdf_hash(password)
-        });
-        Verdict { state: user.state, hash: user.hash.clone(), ok, new_hash }
+            Some(self.kdf_hash(password)?)
+        } else {
+            None
+        };
+        Ok(Verdict { state: user.state, hash: user.hash.clone(), ok, new_hash })
+    }
+
+    /// One Argon2 check of `secret` against a stored hash, counted in `ops`. An unusable stored hash costs one
+    /// dummy verify instead (keyed by `password`) and is `Err(Corrupt)`.
+    fn verify_stored(&self, secret: &str, password: &str, stored: &str, ops: &mut u32) -> Result<bool, StoreError> {
+        match self.kdf_check(secret, stored) {
+            Ok(verified) => {
+                *ops += 1;
+                Ok(verified.ok)
+            }
+            Err(_) => {
+                self.dummy_verify(password, ops)?;
+                Err(StoreError::Corrupt)
+            }
+        }
     }
 
     /// Authenticates a user, enforces per-IP/per-account throttling, and silently upgrades hashes to Argon2id on success.
@@ -292,6 +327,10 @@ impl<S: Store> Engine<S> {
     /// then rehash), which the `Success` answer reveals anyway. Every `Err` returned after Argon2 work began is
     /// padded to 2 operations, so a failing store gives the same answer at the same cost on every path. Lost
     /// races add one operation per re-verification.
+    ///
+    /// A stored hash that is malformed or names parameters over `kdf::STORED_HASH_LIMITS` is never run (a
+    /// planted hash could otherwise cost terabytes of memory or hours of CPU): the login returns `Err(Corrupt)`
+    /// after 2 dummy operations, with nothing counted against the account or the IP.
     pub fn login(&self, name: &str, password: &str, ip: &str, now: u64) -> Result<LoginOutcome, StoreError> {
         // 1) Check per-IP rate limit
         if let Some(retry_at) = self.ip_blocked_until(ip, now)? {
@@ -305,12 +344,20 @@ impl<S: Store> Engine<S> {
             return Ok(LoginOutcome::Overloaded { retry_at: now.saturating_add(1) });
         };
 
+        // Without a dummy hash the uniform cost cannot be kept, so every login fails closed (unreachable with
+        // valid parameters: see `dummy_hash`).
+        if self.dummy_hash.is_none() {
+            return Err(StoreError::Unavailable);
+        }
+
         // 3) Read, decide and write, again from a fresh read after each lost race
         let mut ops = 0u32;
         let result = self.login_rounds(name, password, ip, now, &mut ops);
         if result.is_err() && ops > 0 {
             while ops < ERR_PADDED_OPS {
-                self.dummy_verify(password, &mut ops);
+                if self.dummy_verify(password, &mut ops).is_err() {
+                    break;
+                }
             }
         }
         result
@@ -342,7 +389,7 @@ impl<S: Store> Engine<S> {
         // Reject unknown usernames while still counting against the IP (only once the event is stored)
         let Some(user) = self.store.get_user(name)? else {
             if *ops == 0 {
-                self.dummy_verify(password, ops);
+                self.dummy_verify(password, ops)?;
             }
             self.store.append_audit(event(AuditKind::LoginUnknownUser, None))?;
             let retry_at = self.record_ip_failure(ip, now).max(now);
@@ -352,7 +399,7 @@ impl<S: Store> Engine<S> {
         // Per-account escalating delay, checked on every fresh read
         if now < user.next_allowed {
             if *ops == 0 {
-                self.dummy_verify(password, ops);
+                self.dummy_verify(password, ops)?;
             }
             self.store.append_audit(event(AuditKind::LoginBlockedAccountThrottle, Some(user.state)))?;
             return Ok(Some(LoginOutcome::Throttled { scope: Scope::Account, retry_at: user.next_allowed }));
@@ -361,7 +408,7 @@ impl<S: Store> Engine<S> {
         // Option A: expire legacy MD5 hashes once the migration deadline passes
         if self.policy.strategy == DormantStrategy::Expire && user.state == State::Md5 && now >= self.policy.migration_deadline {
             if *ops == 0 {
-                self.dummy_verify(password, ops);
+                self.dummy_verify(password, ops)?;
             }
             let mut expired = user.clone();
             expired.hash.clear();
@@ -376,7 +423,7 @@ impl<S: Store> Engine<S> {
         }
         if user.state == State::Expired {
             if *ops == 0 {
-                self.dummy_verify(password, ops);
+                self.dummy_verify(password, ops)?;
             }
             self.store.append_audit(event(AuditKind::LoginBlockedExpired, Some(State::Expired)))?;
             return Ok(Some(LoginOutcome::PasswordResetRequired));
@@ -385,7 +432,7 @@ impl<S: Store> Engine<S> {
         // Verify credentials, reusing an earlier result while (state, hash) are unchanged
         let reuse = matches!(cached, Some(v) if v.state == user.state && v.hash == user.hash);
         if !reuse {
-            *cached = Some(self.verify(password, &user, ops));
+            *cached = Some(self.verify(password, &user, ops)?);
         }
         let Some(verdict) = cached.as_ref() else {
             return Err(StoreError::Unavailable);
@@ -432,7 +479,7 @@ impl<S: Store> Engine<S> {
             None => Ok(false),
             Some(mut u) => {
                 let before = u.state;
-                u.hash = self.kdf_hash(new_password);
+                u.hash = self.kdf_hash(new_password)?;
                 u.state = State::Migrated;
                 u.failures = 0;
                 u.next_allowed = 0;
@@ -481,7 +528,7 @@ impl<S: Store> Engine<S> {
             let Some(mut u) = self.store.get_user(&name)? else { continue };
             if now.saturating_sub(u.last_login) >= dormant_after_secs {
                 events.push(AuditEvent::new(now, &name, None, AuditKind::DormantWrapped, Some(u.state)));
-                let wrapped = self.kdf_hash(&u.hash);
+                let wrapped = self.kdf_hash(&u.hash)?;
                 u.hash = wrapped;
                 u.state = State::WrappedMd5;
                 batch.push((name, u));
@@ -492,8 +539,24 @@ impl<S: Store> Engine<S> {
         Ok(n)
     }
 
+    /// Returns the stored hashes of the named users that exist, in the order given, for the cracking demo.
+    ///
+    /// Exclusive admin operation: it takes `&mut self`, so it cannot be reached through the shared `&Engine` that
+    /// serves logins. It and `export_hash_slice` are the only ways to read a full digest from outside this crate.
+    pub fn export_hashes(&mut self, names: &[String]) -> Result<Vec<(String, String)>, StoreError> {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(u) = self.store.get_user(name)? {
+                out.push((name.clone(), u.hash));
+            }
+        }
+        Ok(out)
+    }
+
     /// Exports sample `username:hash` slices formatted for hashcat and John the Ripper.
-    pub fn export_hash_slice(&self, count: usize) -> Result<(), StoreError> {
+    ///
+    /// Exclusive admin operation (`&mut self`), like `export_hashes`: it prints full digests.
+    pub fn export_hash_slice(&mut self, count: usize) -> Result<(), StoreError> {
         let sections = [
             (State::Md5, "MD5 (unsalted)  | hashcat -m 0 --username | john --format=raw-md5"),
             (State::WrappedMd5, "Argon2id(MD5(pw)) wrapped | candidates must be MD5 hex strings"),
@@ -1799,5 +1862,92 @@ mod tests {
             public_result(&expired, DEADLINE + 1),
         ];
         assert_eq!(public, [PublicOutcome::Denied; 5]);
+    }
+
+    // ---------- Step 3D checkpoint 1: hostile stored hashes, dummy hash, previews and exports ----------
+    use crate::kdf::hostile;
+    use std::time::{Duration, Instant};
+
+    fn plant(e: &Engine, name: &str, state: State, stored: &str) {
+        let user = UserRecord { hash: stored.to_string(), state, failures: 0, next_allowed: 0, last_login: 0 };
+        e.store.put_user(name, user).unwrap();
+    }
+
+    /// I3: a planted hash with absurd or malformed parameters is never run. The login answers Err(Corrupt) after
+    /// exactly 2 (dummy) operations, quickly, for a right or a wrong password alike, and nothing is counted.
+    #[test]
+    fn hostile_stored_hash_is_corrupt_at_two_ops_and_counts_nothing() {
+        for (label, stored) in hostile::hashes() {
+            for state in [State::Migrated, State::WrappedMd5] {
+                for password in [PW, "wrong"] {
+                    let e = engine_with(DormantStrategy::Wrap, &[]);
+                    plant(&e, "alice", state, &stored);
+                    let events_before = e.store.audit_count().unwrap();
+                    let start = Instant::now();
+                    let (out, ops) = with_ops(&e, |e| e.login("alice", password, IP, 100));
+                    let took = start.elapsed();
+                    assert_eq!(out, Err(StoreError::Corrupt), "{label} {state:?} {password}");
+                    assert_eq!(ops, 2, "{label} {state:?} {password}");
+                    assert!(took < Duration::from_millis(500), "{label}: took {took:?}");
+                    let u = e.store.get_user("alice").unwrap().unwrap();
+                    assert_eq!((u.state, u.hash.as_str(), u.failures, u.next_allowed), (state, stored.as_str(), 0, 0), "{label}");
+                    assert_eq!(e.store.audit_count().unwrap(), events_before, "{label}");
+                    assert!(!e.ips.lock().unwrap().contains_key(IP), "{label}");
+                    assert_eq!(e.gate().in_flight(), 0);
+                }
+            }
+        }
+    }
+
+    /// The control case: the same shape with sane parameters is an ordinary wrong password (1 operation).
+    #[test]
+    fn well_formed_planted_hash_is_an_ordinary_wrong_password() {
+        let e = engine_with(DormantStrategy::Wrap, &[]);
+        plant(&e, "alice", State::Migrated, &hostile::usable());
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 100).unwrap());
+        assert!(matches!(out, LoginOutcome::InvalidCredentials { .. }));
+        assert_eq!(ops, 1);
+        assert_eq!(e.store.get_user("alice").unwrap().unwrap().failures, 1);
+    }
+
+    /// Without a dummy hash the uniform cost cannot hold, so every login past the gate fails closed at 0 ops.
+    #[test]
+    fn engine_without_a_dummy_hash_fails_every_login_closed() {
+        let mut e = engine_with(DormantStrategy::Wrap, &[]);
+        e.import_md5_hash("alice", &md5_hex(PW), 0).unwrap();
+        e.import_md5_hash("migr", &md5_hex(PW), 0).unwrap();
+        e.login("migr", PW, IP, 1).unwrap();
+        let e = e.without_dummy_hash();
+        let events_before = e.store.audit_count().unwrap();
+        for (name, password) in [("alice", PW), ("alice", "wrong"), ("migr", PW), ("migr", "wrong"), ("ghost", PW)] {
+            let (out, ops) = with_ops(&e, |e| e.login(name, password, "10.0.9.9", 100));
+            assert_eq!((out, ops), (Err(StoreError::Unavailable), 0), "{name}/{password}");
+        }
+        assert_eq!(e.state_of("alice").unwrap(), Some(State::Md5));
+        assert_eq!(e.store.audit_count().unwrap(), events_before);
+        assert_eq!(e.gate().in_flight(), 0);
+    }
+
+    #[test]
+    fn hash_preview_hides_every_digest_character() {
+        let e = engine_with(DormantStrategy::Wrap, &["alice", "bob"]);
+        assert_eq!(e.hash_preview("alice").unwrap().as_deref(), Some("md5$<hidden>"));
+        e.login("bob", PW, IP, 100).unwrap();
+        let full = hash(&e, "bob");
+        let (head, digest) = full.rsplit_once('$').unwrap();
+        let shown = e.hash_preview("bob").unwrap().unwrap();
+        assert_eq!(shown, format!("{head}$<hidden>"));
+        assert!(!shown.contains(digest) && !shown.contains(&digest[..6]));
+        assert_eq!(e.hash_preview("ghost").unwrap(), None);
+    }
+
+    #[test]
+    fn export_hashes_returns_full_hashes_in_order_and_skips_unknown_names() {
+        let mut e = engine_with(DormantStrategy::Wrap, &["alice", "bob"]);
+        e.login("bob", PW, IP, 100).unwrap();
+        let names: Vec<String> = ["bob", "ghost", "alice"].iter().map(|n| n.to_string()).collect();
+        let exported = e.export_hashes(&names).unwrap();
+        assert_eq!(exported, [("bob".to_string(), hash(&e, "bob")), ("alice".to_string(), md5_hex(PW))]);
+        assert!(SIM_FAST.verify(PW, &exported[0].1));
     }
 }

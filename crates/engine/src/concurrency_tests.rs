@@ -740,3 +740,30 @@ fn parallel_imports_of_one_name_on_sqlite_store() {
     let engines = (0..THREADS).map(|_| Engine::with_store(policy(DormantStrategy::Wrap), db.open())).collect();
     assert_parallel_imports_create_once(engines, &db.open(), "parallel_imports_of_one_name_on_sqlite_store");
 }
+
+// ---------- Step 3D checkpoint 1: hostile hashes planted through the store ----------
+
+on_both_stores!(planted_hostile_hashes_are_refused);
+
+/// I3 on both stores: every hostile hash, written straight into the store, makes the login answer Err(Corrupt)
+/// at 2 operations within a short time, and leaves the record and the audit log as they were.
+fn planted_hostile_hashes_are_refused<S: Store>(store: S) {
+    let vectors = crate::kdf::hostile::hashes();
+    for (i, (_, stored)) in vectors.iter().enumerate() {
+        let user = UserRecord { hash: stored.clone(), state: State::Migrated, failures: 0, next_allowed: 0, last_login: 0 };
+        store.put_user(&format!("planted{i}"), user).unwrap();
+    }
+    let e = Engine::with_store(policy(DormantStrategy::Wrap), store);
+    for (i, (label, stored)) in vectors.iter().enumerate() {
+        let name = format!("planted{i}");
+        let before = e.argon2_ops();
+        let start = Instant::now();
+        assert_eq!(e.login(&name, PW, IP, 100), Err(StoreError::Corrupt), "{label}");
+        assert!(start.elapsed() < Duration::from_millis(500), "{label}: took {:?}", start.elapsed());
+        assert_eq!(e.argon2_ops() - before, 2, "{label}");
+        let u = record(e.store(), &name);
+        assert_eq!((u.hash.as_str(), u.failures), (stored.as_str(), 0), "{label}");
+    }
+    assert_eq!(e.store().audit_count().unwrap(), 0);
+    assert_eq!(e.ip_failures(IP), 0);
+}

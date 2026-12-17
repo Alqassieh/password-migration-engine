@@ -1,5 +1,5 @@
 use engine::auth::Engine;
-use engine::kdf::{md5_hex, preview, OWASP, SIM_FAST};
+use engine::kdf::{md5_hex, OWASP, SIM_FAST};
 use engine::policy::{DormantStrategy, LoginOutcome, Policy, State};
 use engine::store::StoreError;
 use engine::sim::{build_engine, data_path, prepare_users, simulate, DataUser, Rng, Tier, CRED_CSV, DAY, DB_CSV};
@@ -66,7 +66,7 @@ fn demo_single_user(users: &[DataUser]) {
     let out = or_exit(e.login(&u.username, &u.password, home, 101));
     show("correct pw inside delay (t=101)", &out, 101);
     or_exit(e.inspect_user(&u.username, &u.password, home, 103));
-    println!("  stored: {}", preview(&or_exit(e.hash_of(&u.username)).expect("known user")));
+    println!("  stored: {}", or_exit(e.hash_preview(&u.username)).unwrap_or_default());
     or_exit(e.inspect_user(&u.username, "wrong-guess", home, 200));
 
     println!("  -- escalating per-account delay (2^failures seconds) --");
@@ -110,7 +110,8 @@ fn demo_dormant(users: &[DataUser]) {
     let mut b = Engine::new(Policy::new(OWASP, DormantStrategy::Wrap, deadline));
     or_exit(b.import_md5_hash(&u.username, &u.md5_hash, 0));
     println!("  wrapped {} account(s)", or_exit(b.wrap_dormant_users(900, 500)));
-    println!("  raw MD5 still present at rest? {}", or_exit(b.hash_of(&u.username)).as_deref() == Some(u.md5_hash.as_str()));
+    let at_rest = or_exit(b.export_hashes(std::slice::from_ref(&u.username)));
+    println!("  raw MD5 still present at rest? {}", at_rest.first().map(|(_, h)| h.as_str()) == Some(u.md5_hash.as_str()));
     or_exit(b.inspect_user(&u.username, "wrong-pw", ip, 2_000));
     or_exit(b.inspect_user(&u.username, &u.password, ip, 2_100));
 }
@@ -339,16 +340,16 @@ fn cmd_export(args: &[String]) {
 
     // AFTER: migrate the same slice through the actual rehash-on-login mechanism at OWASP parameters.
     // Distinct IPs and timestamps keep the per-IP / per-account throttles from interfering.
-    let eng = build_engine(slice, Policy::new(OWASP, DormantStrategy::Wrap, u64::MAX / 2));
+    let mut eng = build_engine(slice, Policy::new(OWASP, DormantStrategy::Wrap, u64::MAX / 2));
     println!("  migrating {} accounts via rehash-on-login at OWASP params (a few seconds)...", n);
     for (i, u) in slice.iter().enumerate() {
         or_exit(eng.login(&u.username, &u.password, &u.ip, 1 + i as u64));
     }
     let argon_path = dir.join("argon2_slice.txt");
     let mut argon_file = BufWriter::new(File::create(&argon_path).expect("create argon2_slice.txt"));
-    for u in slice {
-        let stored = or_exit(eng.hash_of(&u.username)).expect("known user");
-        writeln!(argon_file, "{}:{}", u.username, stored).expect("write argon2 line");
+    let names: Vec<String> = slice.iter().map(|u| u.username.clone()).collect();
+    for (name, stored) in or_exit(eng.export_hashes(&names)) {
+        writeln!(argon_file, "{}:{}", name, stored).expect("write argon2 line");
     }
     argon_file.flush().ok();
 
@@ -495,8 +496,7 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
     println!("\n  Picked {} accounts still on unsalted MD5 ({} weak / {} strong).", want, weak, want - weak);
 
     // BEFORE: attack the MD5 hashes.
-    let stored_hash = |eng: &Engine, n: &String| eng.hash_of(n).map(|h| (n.clone(), h.expect("known user")));
-    let md5_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect::<Result<_, _>>()?;
+    let md5_targets: Vec<(String, String)> = eng.export_hashes(&chosen)?;
     println!("\n  [1] Dictionary attack on the UNSALTED MD5 hashes ({} words)...", wordlist.len());
     let (md5_cracked, md5_time, md5_tries) = crack_md5(&md5_targets, wordlist);
     let md5_rate = md5_tries as f64 / md5_time.as_secs_f64().max(1e-9);
@@ -521,7 +521,7 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
     println!("      {} now stored as Argon2id, each with its own salt.", migrated);
 
     // AFTER: attack the same accounts' Argon2id hashes with the same dictionary.
-    let argon_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect::<Result<_, _>>()?;
+    let argon_targets: Vec<(String, String)> = eng.export_hashes(&chosen)?;
     println!("\n  [3] Same dictionary against the Argon2id hashes (budget {}s)...", budget_secs);
     let (a_cracked, a_time, a_tries) = crack_argon2(&argon_targets, wordlist, Duration::from_secs(budget_secs));
     let a_rate = a_tries as f64 / a_time.as_secs_f64().max(1e-9);
@@ -571,8 +571,8 @@ fn interactive() {
         match choice.as_str() {
             "1" => {
                 if let Some(name) = prompt("  username: ") {
-                    match (or_menu!(eng.state_of(&name)), or_menu!(eng.hash_of(&name))) {
-                        (Some(state), Some(hash)) => println!("  {} state={} hash={}", name, state.label(), preview(&hash)),
+                    match (or_menu!(eng.state_of(&name)), or_menu!(eng.hash_preview(&name))) {
+                        (Some(state), Some(shown)) => println!("  {} state={} hash={}", name, state.label(), shown),
                         _ => println!("  no such user '{}'", name),
                     }
                 }
