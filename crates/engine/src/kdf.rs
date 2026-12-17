@@ -63,3 +63,89 @@ pub fn preview(h: &str) -> String {
         h.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_hex_matches_known_vectors() {
+        assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex("password"), "5f4dcc3b5aa765d61d8327deb882cf99");
+    }
+
+    #[test]
+    fn ct_eq_accepts_equal_strings() {
+        assert!(ct_eq("", ""));
+        assert!(ct_eq("abc123", "abc123"));
+    }
+
+    #[test]
+    fn ct_eq_rejects_different_strings_of_equal_length() {
+        assert!(!ct_eq("abc123", "abc124"));
+        assert!(!ct_eq("abc123", "xbc123"));
+    }
+
+    #[test]
+    fn ct_eq_rejects_different_lengths() {
+        assert!(!ct_eq("abc", "abcd"));
+        assert!(!ct_eq("abcd", "abc"));
+        assert!(!ct_eq("", "a"));
+    }
+
+    #[test]
+    fn backoff_doubles_each_step() {
+        let delays: Vec<u64> = (1..=5).map(|n| backoff(n, 3600)).collect();
+        assert_eq!(delays, [2, 4, 8, 16, 32]);
+    }
+
+    #[test]
+    fn backoff_respects_the_cap() {
+        assert_eq!(backoff(11, 3600), 2048);
+        assert_eq!(backoff(12, 3600), 3600);
+        assert_eq!(backoff(13, 3600), 3600);
+    }
+
+    #[test]
+    fn backoff_does_not_overflow_for_huge_exponents() {
+        assert_eq!(backoff(64, 3600), 3600);
+        assert_eq!(backoff(u32::MAX, 3600), 3600);
+        // Without a limiting cap, the exponent itself saturates at 20.
+        assert_eq!(backoff(u32::MAX, u64::MAX), 1 << 20);
+    }
+
+    #[test]
+    fn kdf_round_trip_verifies() {
+        let stored = SIM_FAST.hash("correct horse");
+        assert!(SIM_FAST.verify("correct horse", &stored));
+    }
+
+    #[test]
+    fn kdf_rejects_wrong_password() {
+        let stored = SIM_FAST.hash("correct horse");
+        assert!(!SIM_FAST.verify("battery staple", &stored));
+    }
+
+    #[test]
+    fn kdf_verify_returns_false_for_garbage_stored_strings() {
+        for garbage in ["", "not a hash", "$argon2id$", "$argon2id$v=19$m=8,t=1,p=1", "5f4dcc3b5aa765d61d8327deb882cf99"] {
+            assert!(!SIM_FAST.verify("password", garbage), "accepted {:?}", garbage);
+        }
+    }
+
+    #[test]
+    fn kdf_salts_each_hash_randomly() {
+        let first = SIM_FAST.hash("same password");
+        let second = SIM_FAST.hash("same password");
+        assert_ne!(first, second);
+        assert!(SIM_FAST.verify("same password", &first));
+        assert!(SIM_FAST.verify("same password", &second));
+    }
+
+    #[test]
+    fn owasp_hash_is_argon2id_phc_with_expected_params() {
+        let stored = OWASP.hash("password");
+        assert!(stored.starts_with("$argon2id$"), "got {}", stored);
+        assert!(stored.contains("m=19456,t=2,p=1"), "got {}", stored);
+    }
+}
