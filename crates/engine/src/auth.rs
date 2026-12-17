@@ -1,3 +1,4 @@
+use crate::admission::AdmissionGate;
 use crate::kdf::{backoff, ct_eq, md5_hex, preview};
 use crate::policy::{DormantStrategy, LoginOutcome, Policy, Scope, State};
 use crate::store::{AuditEvent, AuditKind, MemoryStore, Store, StoreError, UserRecord};
@@ -8,6 +9,14 @@ use std::sync::Mutex;
 /// How many times one login may read the account and try its compare-and-swap write before giving up with
 /// `Err(Unavailable)`: the first try plus three restarts after lost races.
 const MAX_LOGIN_ROUNDS: usize = 4;
+
+/// Every `Err` returned after Argon2 work began is padded with dummy verifies up to this many operations, so a
+/// failing store cannot tell a correct password (which may have cost 2) from a wrong one.
+const ERR_PADDED_OPS: u32 = 2;
+
+/// The secret behind the dummy hash. Its value does not matter: the dummy hash is only ever verified to spend
+/// the same Argon2 work as a real check, and the result is thrown away.
+const DUMMY_SECRET: &str = "uniform-cost-placeholder";
 
 struct IpRecord {
     failures: u32,
@@ -35,6 +44,13 @@ pub struct Engine<S: Store = MemoryStore> {
     policy: Policy,
     /// Every Argon2 computation this engine performs (verify or hash). Crate-private; read by tests.
     argon2_ops: AtomicU64,
+    /// An Argon2id hash made once at construction with the policy's parameters. Verifying it spends one real
+    /// check's worth of work on paths that have no real hash to check. Never exposed.
+    dummy_hash: String,
+    /// Caps the logins past the IP check; the rest are shed.
+    gate: AdmissionGate,
+    /// How many logins were shed by the gate.
+    shed: AtomicU64,
 }
 
 /// The result of checking a password against one (state, hash) pair. It depends on nothing else, so after a lost
@@ -57,7 +73,28 @@ impl Engine {
 impl<S: Store> Engine<S> {
     /// Initializes an engine that keeps its user records in the given store.
     pub fn with_store(policy: Policy, store: S) -> Self {
-        Self { store, ips: Mutex::new(BTreeMap::new()), policy, argon2_ops: AtomicU64::new(0) }
+        let dummy_hash = policy.kdf.hash(DUMMY_SECRET);
+        let gate = AdmissionGate::new(policy.max_concurrent_logins);
+        Self {
+            store,
+            ips: Mutex::new(BTreeMap::new()),
+            policy,
+            argon2_ops: AtomicU64::new(0),
+            dummy_hash,
+            gate,
+            shed: AtomicU64::new(0),
+        }
+    }
+
+    /// How many logins the admission gate has shed. Shed logins are not audited, so this is their only record.
+    pub fn shed_count(&self) -> u64 {
+        self.shed.load(Ordering::Relaxed)
+    }
+
+    /// The admission gate, for tests that hold a permit or check that every permit was given back.
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> &AdmissionGate {
+        &self.gate
     }
 
     /// How many Argon2 computations this engine has performed so far (tests only; the counter is crate-private).
@@ -76,6 +113,12 @@ impl<S: Store> Engine<S> {
     #[cfg(test)]
     pub(crate) fn ip_failures(&self, ip: &str) -> u32 {
         self.ips.lock().map(|ips| ips.get(ip).map_or(0, |r| r.failures)).unwrap_or(0)
+    }
+
+    /// One dummy verify: the same Argon2 work as a real check, result ignored. Counted in `ops`.
+    fn dummy_verify(&self, password: &str, ops: &mut u32) {
+        *ops += 1;
+        let _ = self.kdf_verify(password, &self.dummy_hash);
     }
 
     /// Argon2id verify through the policy's KDF, counted.
@@ -181,14 +224,32 @@ impl<S: Store> Engine<S> {
     }
 
     /// Checks a password against one (state, hash) pair, and computes the migration hash when it is correct.
-    fn verify(&self, password: &str, user: &UserRecord) -> Verdict {
+    ///
+    /// Costs exactly one Argon2 operation, except a correct password on a wrapped account (verify, then the
+    /// migration hash: 2). An MD5 check is not Argon2, so a wrong MD5 password spends a dummy verify instead.
+    fn verify(&self, password: &str, user: &UserRecord, ops: &mut u32) -> Verdict {
         let ok = match user.state {
-            State::Md5 => ct_eq(&md5_hex(password), &user.hash),
-            State::WrappedMd5 => self.kdf_verify(&md5_hex(password), &user.hash),
-            State::Migrated => self.kdf_verify(password, &user.hash),
+            State::Md5 => {
+                let ok = ct_eq(&md5_hex(password), &user.hash);
+                if !ok {
+                    self.dummy_verify(password, ops);
+                }
+                ok
+            }
+            State::WrappedMd5 => {
+                *ops += 1;
+                self.kdf_verify(&md5_hex(password), &user.hash)
+            }
+            State::Migrated => {
+                *ops += 1;
+                self.kdf_verify(password, &user.hash)
+            }
             State::Expired => false,
         };
-        let new_hash = (ok && user.state != State::Migrated).then(|| self.kdf_hash(password));
+        let new_hash = (ok && user.state != State::Migrated).then(|| {
+            *ops += 1;
+            self.kdf_hash(password)
+        });
         Verdict { state: user.state, hash: user.hash.clone(), ok, new_hash }
     }
 
@@ -204,6 +265,19 @@ impl<S: Store> Engine<S> {
     /// call read, so it never overwrites a change it did not see. On a lost race nothing is written or audited and
     /// the call starts again from the read, keeping its password check while the account's state and hash are
     /// unchanged. After `MAX_LOGIN_ROUNDS` lost races it returns `Err(Unavailable)`, with nothing counted.
+    ///
+    /// Load shedding: right after the IP check, the login must get a permit from the admission gate (capacity
+    /// `Policy::with_max_concurrent_logins`, default 16). If none is free it returns `Overloaded` at once, without
+    /// waiting, any store access or any Argon2 work, and only `shed_count` records it. **Shed logins are the one
+    /// deliberate exception to "every answer is audited"**: auditing them would make a shed request as costly as
+    /// the load it is meant to refuse.
+    ///
+    /// Uniform cost: every attempt that gets a permit performs exactly one Argon2 operation before answering,
+    /// whatever the path (unknown user, throttled or expired account, wrong or right password), using a dummy
+    /// hash where there is no real one. The exception is a correct password on a wrapped account (2: verify,
+    /// then rehash), which the `Success` answer reveals anyway. Every `Err` returned after Argon2 work began is
+    /// padded to 2 operations, so a failing store gives the same answer at the same cost on every path. Lost
+    /// races add one operation per re-verification.
     pub fn login(&self, name: &str, password: &str, ip: &str, now: u64) -> Result<LoginOutcome, StoreError> {
         // 1) Check per-IP rate limit
         if let Some(retry_at) = self.ip_blocked_until(ip, now)? {
@@ -211,10 +285,28 @@ impl<S: Store> Engine<S> {
             return Ok(LoginOutcome::Throttled { scope: Scope::Ip, retry_at });
         }
 
-        // 2) Read, decide and write, again from a fresh read after each lost race
+        // 2) Admission: never waits. The permit is held until this function returns, on every path.
+        let Some(_permit) = self.gate.try_acquire() else {
+            self.shed.fetch_add(1, Ordering::Relaxed);
+            return Ok(LoginOutcome::Overloaded { retry_at: now.saturating_add(1) });
+        };
+
+        // 3) Read, decide and write, again from a fresh read after each lost race
+        let mut ops = 0u32;
+        let result = self.login_rounds(name, password, ip, now, &mut ops);
+        if result.is_err() && ops > 0 {
+            while ops < ERR_PADDED_OPS {
+                self.dummy_verify(password, &mut ops);
+            }
+        }
+        result
+    }
+
+    /// Up to `MAX_LOGIN_ROUNDS` read-decide-write rounds. `ops` counts this attempt's Argon2 operations.
+    fn login_rounds(&self, name: &str, password: &str, ip: &str, now: u64, ops: &mut u32) -> Result<LoginOutcome, StoreError> {
         let mut cached: Option<Verdict> = None;
         for _ in 0..MAX_LOGIN_ROUNDS {
-            if let Some(outcome) = self.login_round(name, password, ip, now, &mut cached)? {
+            if let Some(outcome) = self.login_round(name, password, ip, now, &mut cached, ops)? {
                 return Ok(outcome);
             }
         }
@@ -229,11 +321,15 @@ impl<S: Store> Engine<S> {
         ip: &str,
         now: u64,
         cached: &mut Option<Verdict>,
+        ops: &mut u32,
     ) -> Result<Option<LoginOutcome>, StoreError> {
         let event = |kind: AuditKind, state: Option<State>| AuditEvent::new(now, name, Some(ip), kind, state);
 
         // Reject unknown usernames while still counting against the IP (only once the event is stored)
         let Some(user) = self.store.get_user(name)? else {
+            if *ops == 0 {
+                self.dummy_verify(password, ops);
+            }
             self.store.append_audit(event(AuditKind::LoginUnknownUser, None))?;
             let retry_at = self.record_ip_failure(ip, now).max(now);
             return Ok(Some(LoginOutcome::InvalidCredentials { retry_at }));
@@ -241,12 +337,18 @@ impl<S: Store> Engine<S> {
 
         // Per-account escalating delay, checked on every fresh read
         if now < user.next_allowed {
+            if *ops == 0 {
+                self.dummy_verify(password, ops);
+            }
             self.store.append_audit(event(AuditKind::LoginBlockedAccountThrottle, Some(user.state)))?;
             return Ok(Some(LoginOutcome::Throttled { scope: Scope::Account, retry_at: user.next_allowed }));
         }
 
         // Option A: expire legacy MD5 hashes once the migration deadline passes
         if self.policy.strategy == DormantStrategy::Expire && user.state == State::Md5 && now >= self.policy.migration_deadline {
+            if *ops == 0 {
+                self.dummy_verify(password, ops);
+            }
             let mut expired = user.clone();
             expired.hash.clear();
             expired.state = State::Expired;
@@ -259,6 +361,9 @@ impl<S: Store> Engine<S> {
             return Ok(won.then_some(LoginOutcome::PasswordResetRequired));
         }
         if user.state == State::Expired {
+            if *ops == 0 {
+                self.dummy_verify(password, ops);
+            }
             self.store.append_audit(event(AuditKind::LoginBlockedExpired, Some(State::Expired)))?;
             return Ok(Some(LoginOutcome::PasswordResetRequired));
         }
@@ -266,7 +371,7 @@ impl<S: Store> Engine<S> {
         // Verify credentials, reusing an earlier result while (state, hash) are unchanged
         let reuse = matches!(cached, Some(v) if v.state == user.state && v.hash == user.hash);
         if !reuse {
-            *cached = Some(self.verify(password, &user));
+            *cached = Some(self.verify(password, &user, ops));
         }
         let Some(verdict) = cached.as_ref() else {
             return Err(StoreError::Unavailable);
@@ -1330,5 +1435,347 @@ mod tests {
         assert_eq!(e.expire_dormant(DEADLINE), Err(StoreError::Unavailable));
         assert_eq!(names.iter().map(|n| snapshot(&e, n)).collect::<Vec<_>>(), before);
         assert_eq!(e.store.inner.audit_count().unwrap(), 2);
+    }
+
+    // ---------- uniform cost (table e), admission and the public outcome ----------
+    use crate::policy::{public_result, PublicOutcome};
+
+    /// Runs one call and returns its result with the number of Argon2 operations it performed.
+    fn with_ops<S: Store, T>(e: &Engine<S>, call: impl FnOnce(&Engine<S>) -> T) -> (T, u64) {
+        let before = e.argon2_ops();
+        let out = call(e);
+        (out, e.argon2_ops() - before)
+    }
+
+    /// alice is MD5, wally is wrapped and migr is migrated, all with password PW and no failures.
+    fn seed_states<S: Store>(e: &mut Engine<S>) {
+        e.import_md5_hash("alice", &md5_hex(PW), 1_000).unwrap();
+        e.import_md5_hash("migr", &md5_hex(PW), 1_000).unwrap();
+        e.import_md5_hash("wally", &md5_hex(PW), 0).unwrap();
+        assert_eq!(e.wrap_dormant_users(1_000, 500).unwrap(), 1);
+        assert_eq!(e.login("migr", PW, IP, 1_001).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::Md5 });
+    }
+
+    fn states_engine(strategy: DormantStrategy) -> Engine {
+        let mut e = Engine::new(Policy::new(SIM_FAST, strategy, DEADLINE));
+        seed_states(&mut e);
+        e
+    }
+
+    fn failing_states_engine(strategy: DormantStrategy, capacity: usize) -> Engine<FailingStore> {
+        let policy = Policy::new(SIM_FAST, strategy, DEADLINE).with_max_concurrent_logins(capacity);
+        let mut e = Engine::with_store(policy, FailingStore::default());
+        seed_states(&mut e);
+        e
+    }
+
+    #[test]
+    fn cost_row_01_ip_throttled_is_zero() {
+        let e = states_engine(DormantStrategy::Wrap);
+        for i in 0..6 {
+            e.login(&format!("ghost{i}"), "wrong", IP, 2_000).unwrap();
+        }
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 2_000).unwrap());
+        assert!(matches!(out, LoginOutcome::Throttled { scope: Scope::Ip, .. }));
+        assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn cost_row_02_shed_is_zero() {
+        let mut e = Engine::new(Policy::new(SIM_FAST, DormantStrategy::Wrap, DEADLINE).with_max_concurrent_logins(0));
+        e.import_md5_hash("alice", &md5_hex(PW), 0).unwrap();
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 100).unwrap());
+        assert_eq!(out, LoginOutcome::Overloaded { retry_at: 101 });
+        assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn cost_row_03_first_read_failure_is_zero() {
+        let e = failing_states_engine(DormantStrategy::Wrap, 16);
+        e.store.fail_reads.set(true);
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 2_000));
+        assert_eq!(out, Err(StoreError::Unavailable));
+        assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn cost_row_04_unknown_user_is_one_dummy_verify() {
+        let e = states_engine(DormantStrategy::Wrap);
+        let (out, ops) = with_ops(&e, |e| e.login("ghost", PW, IP, 2_000).unwrap());
+        assert!(matches!(out, LoginOutcome::InvalidCredentials { .. }));
+        assert_eq!(ops, 1);
+    }
+
+    #[test]
+    fn cost_row_05_throttled_account_is_one_dummy_verify() {
+        let e = states_engine(DormantStrategy::Wrap);
+        e.login("migr", "wrong", IP, 2_000).unwrap();
+        let (out, ops) = with_ops(&e, |e| e.login("migr", PW, IP, 2_000).unwrap());
+        assert!(matches!(out, LoginOutcome::Throttled { scope: Scope::Account, .. }));
+        assert_eq!(ops, 1);
+    }
+
+    #[test]
+    fn cost_row_06_lazy_expiry_is_one_dummy_verify() {
+        let e = states_engine(DormantStrategy::Expire);
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, DEADLINE).unwrap());
+        assert_eq!(out, LoginOutcome::PasswordResetRequired);
+        assert_eq!(e.state_of("alice").unwrap(), Some(State::Expired));
+        assert_eq!(ops, 1);
+    }
+
+    #[test]
+    fn cost_row_07_already_expired_is_one_dummy_verify() {
+        let e = states_engine(DormantStrategy::Expire);
+        e.login("alice", PW, IP, DEADLINE).unwrap();
+        for password in [PW, "wrong"] {
+            let (out, ops) = with_ops(&e, |e| e.login("alice", password, IP, DEADLINE + 1).unwrap());
+            assert_eq!(out, LoginOutcome::PasswordResetRequired);
+            assert_eq!(ops, 1);
+        }
+    }
+
+    #[test]
+    fn cost_row_08_md5_wrong_password_is_one_dummy_verify() {
+        let e = states_engine(DormantStrategy::Wrap);
+        let (out, ops) = with_ops(&e, |e| e.login("alice", "wrong", IP, 2_000).unwrap());
+        assert!(matches!(out, LoginOutcome::InvalidCredentials { .. }));
+        assert_eq!(ops, 1);
+    }
+
+    #[test]
+    fn cost_row_09_md5_correct_password_is_one_migration_hash() {
+        let e = states_engine(DormantStrategy::Wrap);
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 2_000).unwrap());
+        assert_eq!(out, LoginOutcome::Success { migrated_now: true, from: State::Md5 });
+        assert_eq!(ops, 1);
+    }
+
+    #[test]
+    fn cost_row_10_wrapped_wrong_password_is_one_verify() {
+        let e = states_engine(DormantStrategy::Wrap);
+        let (out, ops) = with_ops(&e, |e| e.login("wally", "wrong", IP, 2_000).unwrap());
+        assert!(matches!(out, LoginOutcome::InvalidCredentials { .. }));
+        assert_eq!(ops, 1);
+    }
+
+    /// The one exception (R2): verify, then the migration hash. Only a Success reveals it, and Success says so anyway.
+    #[test]
+    fn cost_row_11_wrapped_correct_password_is_verify_plus_migration_hash() {
+        let e = states_engine(DormantStrategy::Wrap);
+        let (out, ops) = with_ops(&e, |e| e.login("wally", PW, IP, 2_000).unwrap());
+        assert_eq!(out, LoginOutcome::Success { migrated_now: true, from: State::WrappedMd5 });
+        assert_eq!(ops, 2);
+    }
+
+    #[test]
+    fn cost_row_12_migrated_wrong_password_is_one_verify() {
+        let e = states_engine(DormantStrategy::Wrap);
+        let (out, ops) = with_ops(&e, |e| e.login("migr", "wrong", IP, 2_000).unwrap());
+        assert!(matches!(out, LoginOutcome::InvalidCredentials { .. }));
+        assert_eq!(ops, 1);
+    }
+
+    #[test]
+    fn cost_row_13_migrated_correct_password_is_one_verify() {
+        let e = states_engine(DormantStrategy::Wrap);
+        let (out, ops) = with_ops(&e, |e| e.login("migr", PW, IP, 2_000).unwrap());
+        assert_eq!(out, LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+        assert_eq!(ops, 1);
+    }
+
+    /// Row 14 and I7: with the store unable to write, every path that began work answers the same Err after
+    /// exactly 2 operations, and nothing is counted against the account or the IP.
+    #[test]
+    fn cost_row_14_store_failure_on_every_path_is_the_same_err_at_two_ops() {
+        type Setup = fn(&Engine<FailingStore>);
+        let cases: [(DormantStrategy, &str, &str, u64, Setup); 10] = [
+            (DormantStrategy::Wrap, "ghost", PW, 2_000, |_| {}),
+            (DormantStrategy::Wrap, "alice", "wrong", 2_000, |_| {}),
+            (DormantStrategy::Wrap, "alice", PW, 2_000, |_| {}),
+            (DormantStrategy::Wrap, "wally", "wrong", 2_000, |_| {}),
+            (DormantStrategy::Wrap, "wally", PW, 2_000, |_| {}),
+            (DormantStrategy::Wrap, "migr", "wrong", 2_000, |_| {}),
+            (DormantStrategy::Wrap, "migr", PW, 2_000, |_| {}),
+            (DormantStrategy::Wrap, "migr", PW, 2_000, |e| {
+                e.login("migr", "wrong", "10.0.0.7", 2_000).unwrap(); // account throttled until 2_002
+            }),
+            (DormantStrategy::Expire, "alice", PW, DEADLINE, |_| {}),
+            (DormantStrategy::Expire, "alice", PW, DEADLINE + 1, |e| {
+                e.login("alice", PW, "10.0.0.7", DEADLINE).unwrap(); // already expired
+            }),
+        ];
+        for (strategy, name, password, now, setup) in cases {
+            let e = failing_states_engine(strategy, 16);
+            setup(&e);
+            let before = snapshot(&e, name);
+            e.store.fail_writes.set(true);
+            let (out, ops) = with_ops(&e, |e| e.login(name, password, IP, now));
+            assert_eq!(out, Err(StoreError::Unavailable), "{name}/{password}/{now}");
+            assert_eq!(ops, 2, "{name}/{password}/{now}");
+            assert_eq!(snapshot(&e, name), before, "{name}/{password}/{now}");
+            assert_eq!(e.gate().in_flight(), 0);
+        }
+    }
+
+    /// The Step 3B-3 timing oracle: with a failing store, right and wrong passwords now cost the same.
+    #[test]
+    fn failing_store_costs_the_same_for_right_and_wrong_passwords() {
+        for name in ["alice", "wally", "migr"] {
+            let costs: Vec<u64> = [PW, "wrong"]
+                .iter()
+                .map(|password| {
+                    let e = failing_states_engine(DormantStrategy::Wrap, 16);
+                    e.store.fail_writes.set(true);
+                    let (out, ops) = with_ops(&e, |e| e.login(name, password, IP, 2_000));
+                    assert_eq!(out, Err(StoreError::Unavailable));
+                    ops
+                })
+                .collect();
+            assert_eq!(costs, [2, 2], "{name}");
+        }
+    }
+
+    /// An Err before any work (the IP-throttled append, or the first read) is not padded.
+    #[test]
+    fn store_failure_before_any_work_is_not_padded() {
+        let e = failing_states_engine(DormantStrategy::Wrap, 16);
+        for i in 0..6 {
+            e.login(&format!("ghost{i}"), "wrong", IP, 2_000).unwrap();
+        }
+        e.store.fail_writes.set(true);
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 2_000));
+        assert_eq!((out, ops), (Err(StoreError::Unavailable), 0));
+        e.store.fail_writes.set(false);
+        e.store.fail_reads.set(true);
+        let (out, ops) = with_ops(&e, |e| e.login("alice", PW, "10.0.0.8", 2_000));
+        assert_eq!((out, ops), (Err(StoreError::Unavailable), 0));
+    }
+
+    #[test]
+    fn shed_at_capacity_zero_costs_nothing_and_touches_no_store() {
+        let policy = Policy::new(SIM_FAST, DormantStrategy::Wrap, DEADLINE).with_max_concurrent_logins(0);
+        let mut e = Engine::with_store(policy, FailingStore::default());
+        e.import_md5_hash("alice", &md5_hex(PW), 0).unwrap();
+        let events_before = e.store.inner.audit_count().unwrap();
+        // Any store access would now return Err instead of Overloaded.
+        for flag in [&e.store.fail_reads, &e.store.fail_writes, &e.store.fail_batch, &e.store.fail_audit] {
+            flag.set(true);
+        }
+        for (i, (name, password)) in [("alice", PW), ("alice", "wrong"), ("ghost", "x")].into_iter().enumerate() {
+            let (out, ops) = with_ops(&e, |e| e.login(name, password, IP, 100));
+            assert_eq!(out, Ok(LoginOutcome::Overloaded { retry_at: 101 }));
+            assert_eq!(ops, 0);
+            assert_eq!(e.shed_count(), i as u64 + 1);
+        }
+        assert_eq!(e.store.inner.audit_count().unwrap(), events_before);
+        assert_eq!(snapshot(&e, "alice").ip, None);
+        assert_eq!(e.store.unaudited_writes.get(), 0);
+    }
+
+    #[test]
+    fn shed_while_the_only_permit_is_held_then_admitted_once_released() {
+        let mut e = Engine::new(Policy::new(SIM_FAST, DormantStrategy::Wrap, DEADLINE).with_max_concurrent_logins(1));
+        e.import_md5_hash("alice", &md5_hex(PW), 0).unwrap();
+        let events_before = e.store.audit_count().unwrap();
+        let permit = e.gate().try_acquire().unwrap();
+        for i in 0..5u64 {
+            let (out, ops) = with_ops(&e, |e| e.login("alice", PW, IP, 100 + i).unwrap());
+            assert_eq!(out, LoginOutcome::Overloaded { retry_at: 101 + i });
+            assert_eq!(ops, 0);
+        }
+        assert_eq!(e.shed_count(), 5);
+        assert_eq!(e.store.audit_count().unwrap(), events_before);
+        assert_eq!(e.state_of("alice").unwrap(), Some(State::Md5));
+        drop(permit);
+        assert_eq!(e.login("alice", PW, IP, 200).unwrap(), LoginOutcome::Success { migrated_now: true, from: State::Md5 });
+        assert_eq!((e.shed_count(), e.gate().in_flight()), (5, 0));
+    }
+
+    /// At capacity 1, every return path gives the permit back: none of these calls is ever shed.
+    #[test]
+    fn permits_are_released_on_every_return_path() {
+        let e = failing_states_engine(DormantStrategy::Wrap, 1);
+        for round in 0..3u64 {
+            let t = 2_000 + 10_000 * round;
+            let outcomes = [
+                e.login("migr", PW, "10.0.3.1", t),
+                e.login("ghost", "x", "10.0.3.2", t),
+                e.login("alice", "wrong", "10.0.3.3", t),
+                e.login("alice", PW, "10.0.3.3", t), // account throttled
+                {
+                    e.store.fail_writes.set(true);
+                    let r = e.login("migr", "wrong", "10.0.3.4", t); // Err after work
+                    e.store.fail_writes.set(false);
+                    r
+                },
+                {
+                    e.store.fail_reads.set(true);
+                    let r = e.login("migr", PW, "10.0.3.5", t); // Err before work
+                    e.store.fail_reads.set(false);
+                    r
+                },
+            ];
+            for out in &outcomes {
+                assert!(!matches!(out, Ok(LoginOutcome::Overloaded { .. })), "round {round}: {outcomes:?}");
+            }
+            assert!(outcomes[4].is_err() && outcomes[5].is_err());
+            assert_eq!(e.gate().in_flight(), 0);
+        }
+        assert_eq!(e.shed_count(), 0);
+    }
+
+    #[test]
+    fn public_outcome_maps_every_path() {
+        let e = states_engine(DormantStrategy::Expire);
+        let now = 2_000;
+        let public = |r: Result<LoginOutcome, StoreError>| public_result(&r, now);
+        assert_eq!(public(e.login("migr", PW, IP, now)), PublicOutcome::Success);
+        assert_eq!(public(e.login("alice", PW, IP, now)), PublicOutcome::Success); // migrates
+        assert_eq!(public(e.login("wally", "wrong", IP, now)), PublicOutcome::Denied);
+        assert_eq!(public(e.login("ghost", "wrong", IP, now)), PublicOutcome::Denied);
+        assert_eq!(public(e.login("wally", PW, IP, now)), PublicOutcome::Denied); // account throttled
+        // IP throttled: retry_after is retry_at - now.
+        for i in 0..4 {
+            e.login(&format!("ghost{i}"), "wrong", IP, now).unwrap();
+        }
+        let throttled = e.login("migr", PW, IP, now).unwrap();
+        let LoginOutcome::Throttled { scope: Scope::Ip, retry_at } = throttled else { panic!("{throttled:?}") };
+        assert_eq!(throttled.public(now), PublicOutcome::TooManyAttempts { retry_after: retry_at - now });
+        // Expired (lazily now, then already), shed, store errors, and a retry time already passed.
+        let x = states_engine(DormantStrategy::Expire);
+        assert_eq!(public_result(&x.login("alice", "wrong", IP, DEADLINE), DEADLINE), PublicOutcome::Denied);
+        assert_eq!(public_result(&x.login("alice", PW, IP, DEADLINE + 1), DEADLINE + 1), PublicOutcome::Denied);
+        assert_eq!(LoginOutcome::Overloaded { retry_at: now + 1 }.public(now), PublicOutcome::TooManyAttempts { retry_after: 1 });
+        assert_eq!(public_result(&Err(StoreError::Unavailable), now), PublicOutcome::Unavailable);
+        assert_eq!(public_result(&Err(StoreError::Corrupt), now), PublicOutcome::Unavailable);
+        assert_eq!(
+            LoginOutcome::Throttled { scope: Scope::Ip, retry_at: 5 }.public(10),
+            PublicOutcome::TooManyAttempts { retry_after: 0 }
+        );
+        assert_eq!(LoginOutcome::Overloaded { retry_at: 5 }.public(10), PublicOutcome::TooManyAttempts { retry_after: 0 });
+    }
+
+    #[test]
+    fn denied_is_identical_for_wrong_password_unknown_user_throttled_and_expired() {
+        let e = states_engine(DormantStrategy::Expire);
+        let wrong = e.login("migr", "wrong", "10.0.4.1", 2_000);
+        let unknown = e.login("ghost", PW, "10.0.4.2", 2_000);
+        let throttled = e.login("migr", PW, "10.0.4.3", 2_000);
+        let expiring = e.login("alice", PW, "10.0.4.4", DEADLINE);
+        let expired = e.login("alice", "wrong", "10.0.4.5", DEADLINE + 1);
+        // Internally they differ (even retry_at differs between a wrong password and an unknown name)...
+        assert_ne!(wrong, unknown);
+        assert!(matches!(throttled, Ok(LoginOutcome::Throttled { scope: Scope::Account, .. })));
+        assert_eq!((&expiring, &expired), (&Ok(LoginOutcome::PasswordResetRequired), &Ok(LoginOutcome::PasswordResetRequired)));
+        // ...but an outside caller gets one identical answer.
+        let public = [
+            public_result(&wrong, 2_000),
+            public_result(&unknown, 2_000),
+            public_result(&throttled, 2_000),
+            public_result(&expiring, DEADLINE),
+            public_result(&expired, DEADLINE + 1),
+        ];
+        assert_eq!(public, [PublicOutcome::Denied; 5]);
     }
 }

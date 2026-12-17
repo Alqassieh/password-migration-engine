@@ -1,5 +1,6 @@
 //! Password storage migration engine (library crate).
 
+pub mod admission;
 pub mod auth;
 #[cfg(test)]
 mod concurrency_tests;

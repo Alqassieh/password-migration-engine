@@ -13,9 +13,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Barrier;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DEADLINE: u64 = 100_000;
 const PW: &str = "right-pw";
@@ -531,4 +531,132 @@ fn parallel_logins_across_two_sqlite_connections() {
     assert_eq!(count_for(&s, "bob", AuditKind::LoginBadPassword), 1);
     assert_eq!(count_for(&s, "bob", AuditKind::LoginBlockedAccountThrottle), THREADS - 1);
     assert_eq!(record(&s, "bob").failures, 1);
+}
+
+// ---------- Checkpoint 2: cost on lost races, padding, and the admission cap under threads ----------
+
+on_both_stores!(race_wrapped_migration_loses_costs_three_ops, race_restart_limit_err_is_padded_and_releases_the_permit);
+
+/// Row 15 of the cost table: a correct password on a wrapped account that loses to another migration spends its
+/// verify and migration hash (2), then verifies the winner's hash (+1).
+fn race_wrapped_migration_loses_costs_three_ops<S: Store + 'static>(store: S) {
+    seed(&store, DormantStrategy::Wrap, &["alice"]);
+    assert_eq!(Engine::with_store(policy(DormantStrategy::Wrap), &store).wrap_dormant_users(1_000, 500).unwrap(), 1);
+    let e = Engine::with_store(
+        policy(DormantStrategy::Wrap),
+        GapStore::new(store, move |inner: &S, _name: &str, n: usize| {
+            if n == 1 {
+                let other = Engine::with_store(policy(DormantStrategy::Wrap), inner);
+                let won = other.login("alice", PW, IP2, 1_001).unwrap();
+                assert_eq!(won, LoginOutcome::Success { migrated_now: true, from: State::WrappedMd5 });
+            }
+        }),
+    );
+    let before = e.argon2_ops();
+    assert_eq!(e.login("alice", PW, IP, 1_001).unwrap(), LoginOutcome::Success { migrated_now: false, from: State::Migrated });
+    assert_eq!(e.argon2_ops() - before, 3);
+    assert_eq!(count(&e.store().inner, AuditKind::LoginMigrated), 1);
+}
+
+/// Giving up after the restart limit is an Err after work began, so it is padded to 2 operations, and its
+/// permit is given back (at capacity 1, the next login is not shed).
+fn race_restart_limit_err_is_padded_and_releases_the_permit<S: Store + 'static>(store: S) {
+    seed(&store, DormantStrategy::Wrap, &["alice"]);
+    let e = Engine::with_store(
+        policy(DormantStrategy::Wrap).with_max_concurrent_logins(1),
+        GapStore::new(store, move |inner: &S, _name: &str, n: usize| {
+            let mut u = record(inner, "alice");
+            u.last_login = n as u64;
+            inner.put_user("alice", u).unwrap();
+        }),
+    );
+    for password in ["wrong", PW] {
+        let before = e.argon2_ops();
+        assert_eq!(e.login("alice", password, IP, 100), Err(StoreError::Unavailable));
+        // One operation (dummy verify for a wrong MD5 password, or the migration hash), reused each round, padded to 2.
+        assert_eq!(e.argon2_ops() - before, 2, "{password}");
+        assert_eq!(e.gate().in_flight(), 0);
+    }
+    assert_eq!(e.shed_count(), 0);
+}
+
+/// A MemoryStore whose reads take 20 ms, and which records how many reads run at the same moment. Every store
+/// access a login makes past the IP check happens while it holds a permit.
+#[derive(Default)]
+struct SlowStore {
+    inner: crate::store::MemoryStore,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+}
+
+impl Store for SlowStore {
+    fn get_user(&self, name: &str) -> Result<Option<UserRecord>, StoreError> {
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        let found = self.inner.get_user(name);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        found
+    }
+    fn put_user(&self, name: &str, user: UserRecord) -> Result<(), StoreError> {
+        self.inner.put_user(name, user)
+    }
+    fn put_users(&self, batch: Vec<(String, UserRecord)>) -> Result<(), StoreError> {
+        self.inner.put_users(batch)
+    }
+    fn user_count(&self) -> Result<usize, StoreError> {
+        self.inner.user_count()
+    }
+    fn count_in_state(&self, state: State) -> Result<usize, StoreError> {
+        self.inner.count_in_state(state)
+    }
+    fn names_in_state(&self, state: State) -> Result<Vec<String>, StoreError> {
+        self.inner.names_in_state(state)
+    }
+    fn put_user_audited(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<(), StoreError> {
+        self.inner.put_user_audited(name, user, event)
+    }
+    fn append_audit(&self, event: AuditEvent) -> Result<(), StoreError> {
+        self.inner.append_audit(event)
+    }
+    fn put_user_audited_if_unchanged(
+        &self,
+        name: &str,
+        expected: &UserRecord,
+        new: UserRecord,
+        event: AuditEvent,
+    ) -> Result<bool, StoreError> {
+        self.inner.put_user_audited_if_unchanged(name, expected, new, event)
+    }
+    fn insert_user_audited_if_absent(&self, name: &str, user: UserRecord, event: AuditEvent) -> Result<bool, StoreError> {
+        self.inner.insert_user_audited_if_absent(name, user, event)
+    }
+    fn put_users_audited(&self, batch: Vec<(String, UserRecord)>, events: Vec<AuditEvent>) -> Result<(), StoreError> {
+        self.inner.put_users_audited(batch, events)
+    }
+    fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        self.inner.recent_audit(limit)
+    }
+    fn audit_count(&self) -> Result<usize, StoreError> {
+        self.inner.audit_count()
+    }
+}
+
+/// 8 threads at capacity 2: never more than 2 logins inside at once, every login is either shed or completed,
+/// shed_count is exact, and shed logins are not audited.
+#[test]
+fn admission_cap_holds_under_parallel_logins() {
+    let e = Engine::with_store(policy(DormantStrategy::Wrap).with_max_concurrent_logins(2), SlowStore::default());
+    let results = run_parallel(&e, "admission_cap_holds_under_parallel_logins", |e, ip, t| {
+        e.login(&format!("ghost{t}"), "x", ip, 100)
+    });
+    let shed = results.iter().filter(|r| matches!(r, Ok(LoginOutcome::Overloaded { retry_at: 101 }))).count();
+    let completed = results.iter().filter(|r| matches!(r, Ok(LoginOutcome::InvalidCredentials { .. }))).count();
+    eprintln!("admission_cap_holds_under_parallel_logins: {completed} completed, {shed} shed");
+    assert_eq!(shed + completed, THREADS, "{results:?}");
+    assert!(completed >= 1);
+    assert_eq!(e.shed_count(), shed as u64);
+    assert!(e.store().max_active.load(Ordering::SeqCst) <= 2);
+    assert_eq!(e.gate().in_flight(), 0);
+    assert_eq!(e.store().audit_count().unwrap(), completed);
 }
