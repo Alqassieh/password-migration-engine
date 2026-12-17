@@ -1,0 +1,34 @@
+John the Ripper - cracking results
+===================================
+Dataset:  user_table_group14.csv  (2500 accounts: 1000 weak / 1500 strong)
+Wordlist: John's password.lst  (~1.8 million entries)
+Tool:     John the Ripper 1.9.0-jumbo
+Date:     2026-11-30
+
+BEFORE MIGRATION - unsalted MD5
+  command:    john --format=raw-md5 --wordlist=password.lst md5_slice.txt
+  cracked:    1000 / 2500   (1000 weak, 0 strong)
+  time:       under 1 second (whole wordlist)
+  throughput: ~3,096 MC/s  (about 3 billion candidate hashes per second)
+  result:     every weak password recovered; no strong password recovered.
+              Because the hashes are unsalted, one pass of the wordlist
+              attacks all 2500 accounts at once.
+
+AFTER MIGRATION - Argon2id, per-user salt (OWASP m=19 MiB, t=2, p=1)
+  command:    john --format=argon2 --wordlist=password.lst --max-run-time=60 argon2_slice.txt
+  cracked:    0 / 2500   (0 weak, 0 strong) within the 60-second budget
+  throughput: ~196 C/s   (candidate hashes per second, across all salts)
+  result:     the same wordlist recovers nothing in a minute, because each
+              hash has its own salt and must be attacked separately at
+              memory-hard cost.
+
+COMPARISON
+  Throughput:  ~3,000,000,000 / s (MD5)  vs  ~196 / s (Argon2id)
+               = roughly 16 million times slower.
+  In the time MD5 broke all 1000 weak accounts (under a second),
+  Argon2id cracked nothing at all.
+
+FILES IN THIS FOLDER
+  md5_cracked.txt     - the username:password pairs John recovered from the MD5 table (1000 lines)
+  argon2_cracked.txt  - what John recovered from the Argon2id table (none)
+  results_summary.txt  - this file
