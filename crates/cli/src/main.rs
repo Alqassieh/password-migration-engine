@@ -35,7 +35,7 @@ fn demo_single_user(users: &[DataUser]) {
     let out = e.login(&u.username, &u.password, home, 101);
     show("correct pw inside delay (t=101)", &out, 101);
     e.inspect_user(&u.username, &u.password, home, 103);
-    println!("  stored: {}", preview(&e.users[&u.username].hash));
+    println!("  stored: {}", preview(e.hash_of(&u.username).expect("known user")));
     e.inspect_user(&u.username, "wrong-guess", home, 200);
 
     println!("  -- escalating per-account delay (2^failures seconds) --");
@@ -79,7 +79,7 @@ fn demo_dormant(users: &[DataUser]) {
     let mut b = Engine::new(Policy::new(OWASP, DormantStrategy::Wrap, deadline));
     b.import_md5_hash(&u.username, &u.md5_hash, 0);
     println!("  wrapped {} account(s)", b.wrap_dormant_users(900, 500));
-    println!("  raw MD5 still present at rest? {}", b.users.values().any(|x| x.hash == u.md5_hash));
+    println!("  raw MD5 still present at rest? {}", b.hash_of(&u.username) == Some(u.md5_hash.as_str()));
     b.inspect_user(&u.username, "wrong-pw", ip, 2_000);
     b.inspect_user(&u.username, &u.password, ip, 2_100);
 }
@@ -316,7 +316,7 @@ fn cmd_export(args: &[String]) {
     let argon_path = dir.join("argon2_slice.txt");
     let mut argon_file = BufWriter::new(File::create(&argon_path).expect("create argon2_slice.txt"));
     for u in slice {
-        let stored = &eng.users[&u.username].hash;
+        let stored = eng.hash_of(&u.username).expect("known user");
         writeln!(argon_file, "{}:{}", u.username, stored).expect("write argon2 line");
     }
     argon_file.flush().ok();
@@ -445,12 +445,7 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
         println!("  (no wordlist loaded - cannot run the crack demo)");
         return;
     }
-    let md5_names: Vec<String> = eng
-        .users
-        .iter()
-        .filter(|(_, u)| u.state == State::Md5)
-        .map(|(n, _)| n.clone())
-        .collect();
+    let md5_names = eng.usernames_in_state(State::Md5);
     if md5_names.is_empty() {
         println!("  No un-migrated (MD5) accounts left to attack.");
         return;
@@ -469,7 +464,8 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
     println!("\n  Picked {} accounts still on unsalted MD5 ({} weak / {} strong).", want, weak, want - weak);
 
     // BEFORE: attack the MD5 hashes.
-    let md5_targets: Vec<(String, String)> = chosen.iter().map(|n| (n.clone(), eng.users[n].hash.clone())).collect();
+    let stored_hash = |eng: &Engine, n: &String| (n.clone(), eng.hash_of(n).expect("known user").to_string());
+    let md5_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect();
     println!("\n  [1] Dictionary attack on the UNSALTED MD5 hashes ({} words)...", wordlist.len());
     let (md5_cracked, md5_time, md5_tries) = crack_md5(&md5_targets, wordlist);
     let md5_rate = md5_tries as f64 / md5_time.as_secs_f64().max(1e-9);
@@ -490,11 +486,11 @@ fn menu_crack_comparison(eng: &mut Engine, users: &[DataUser], wordlist: &[Strin
             t += 1;
         }
     }
-    let migrated = chosen.iter().filter(|n| eng.users[n.as_str()].state == State::Migrated).count();
+    let migrated = chosen.iter().filter(|n| eng.state_of(n) == Some(State::Migrated)).count();
     println!("      {} now stored as Argon2id, each with its own salt.", migrated);
 
     // AFTER: attack the same accounts' Argon2id hashes with the same dictionary.
-    let argon_targets: Vec<(String, String)> = chosen.iter().map(|n| (n.clone(), eng.users[n].hash.clone())).collect();
+    let argon_targets: Vec<(String, String)> = chosen.iter().map(|n| stored_hash(eng, n)).collect();
     println!("\n  [3] Same dictionary against the Argon2id hashes (budget {}s)...", budget_secs);
     let (a_cracked, a_time, a_tries) = crack_argon2(&argon_targets, wordlist, Duration::from_secs(budget_secs));
     let a_rate = a_tries as f64 / a_time.as_secs_f64().max(1e-9);
@@ -522,7 +518,7 @@ fn interactive() {
     let mut rng = Rng(0xDEAD_BEEF_1234_5678);
     let dmap: HashMap<&str, &DataUser> = users.iter().map(|u| (u.username.as_str(), u)).collect();
     let clock = Instant::now();
-    println!("Loaded {} accounts, all starting as unsalted MD5.", eng.users.len());
+    println!("Loaded {} accounts, all starting as unsalted MD5.", eng.user_count());
 
     loop {
         let c = eng.counts();
@@ -541,9 +537,9 @@ fn interactive() {
         match choice.as_str() {
             "1" => {
                 if let Some(name) = prompt("  username: ") {
-                    match eng.users.get(&name) {
-                        Some(u) => println!("  {} state={} hash={}", name, u.state.label(), preview(&u.hash)),
-                        None => println!("  no such user '{}'", name),
+                    match (eng.state_of(&name), eng.hash_of(&name)) {
+                        (Some(state), Some(hash)) => println!("  {} state={} hash={}", name, state.label(), preview(hash)),
+                        _ => println!("  no such user '{}'", name),
                     }
                 }
             }
@@ -556,17 +552,17 @@ fn interactive() {
                     Some(s) => s,
                     None => continue,
                 };
-                if !eng.users.contains_key(&name) {
+                let Some(state_before) = eng.state_of(&name) else {
                     println!("  no such user '{}'", name);
                     continue;
-                }
-                let before = eng.users[&name].state.label().to_string();
+                };
+                let before = state_before.label();
                 let ip = dmap.get(name.as_str()).map(|d| d.ip.clone()).unwrap_or_else(|| "203.0.113.1".to_string());
                 let now = clock.elapsed().as_secs();
                 let out = eng.login(&name, &pw, &ip, now);
                 println!("  before: {}", before);
                 println!("  result: {}", out.notice(now));
-                println!("  after:  {}", eng.users[&name].state.label());
+                println!("  after:  {}", eng.state_of(&name).expect("known user").label());
             }
             "3" => {
                 let c = eng.counts();
@@ -587,7 +583,7 @@ fn interactive() {
                     Some(s) => s,
                     None => continue,
                 };
-                if !eng.users.contains_key(&name) {
+                if eng.state_of(&name).is_none() {
                     println!("  no such user '{}'", name);
                     continue;
                 }

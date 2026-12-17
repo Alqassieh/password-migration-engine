@@ -2,9 +2,9 @@ use crate::kdf::{backoff, ct_eq, md5_hex, preview};
 use crate::policy::{DormantStrategy, LoginOutcome, Policy, Scope, State};
 use std::collections::BTreeMap;
 
-pub struct User {
-    pub hash: String,
-    pub state: State,
+struct User {
+    hash: String,
+    state: State,
     failures: u32,
     next_allowed: u64,
     last_login: u64,
@@ -25,7 +25,7 @@ pub struct Counts {
 }
 
 pub struct Engine {
-    pub users: BTreeMap<String, User>,
+    users: BTreeMap<String, User>,
     ips: BTreeMap<String, IpRecord>,
     policy: Policy,
 }
@@ -53,6 +53,21 @@ impl Engine {
     /// Returns the current migration state of a given user.
     pub fn state_of(&self, name: &str) -> Option<State> {
         self.users.get(name).map(|u| u.state)
+    }
+
+    /// Returns the stored hash of a given user (empty once expired), read-only.
+    pub fn hash_of(&self, name: &str) -> Option<&str> {
+        self.users.get(name).map(|u| u.hash.as_str())
+    }
+
+    /// Returns the total number of accounts.
+    pub fn user_count(&self) -> usize {
+        self.users.len()
+    }
+
+    /// Lists the usernames currently in the given migration state, in sorted order.
+    pub fn usernames_in_state(&self, state: State) -> Vec<String> {
+        self.users.iter().filter(|(_, u)| u.state == state).map(|(n, _)| n.clone()).collect()
     }
 
     /// Counts how many accounts are currently in each migration state.
