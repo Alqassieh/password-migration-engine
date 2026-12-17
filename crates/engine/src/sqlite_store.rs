@@ -799,4 +799,480 @@ mod tests {
         assert!(matches!(SqliteStore::open(":memory:"), Err(StoreError::Unavailable)));
         assert!(!Path::new(":memory:").exists());
     }
+
+    // ---------- m) audit log ----------
+    use crate::store::{AuditEvent, AuditKind, AuditRecord};
+
+    fn ev(ts: u64, name: &str, ip: Option<&str>, kind: AuditKind, state: Option<State>) -> AuditEvent {
+        AuditEvent::new(ts, name, ip, kind, state)
+    }
+
+    fn all_audit(s: &impl Store) -> Vec<AuditRecord> {
+        s.recent_audit(usize::MAX).unwrap()
+    }
+
+    /// The audit methods, run for both stores.
+    fn audit_conformance<S: Store>(s: &S) {
+        assert_eq!(s.audit_count().unwrap(), 0);
+        assert!(all_audit(s).is_empty());
+
+        // Every kind and every state, and no state, round trip; ids are 1, 2, 3, ...
+        let mut expected = Vec::new();
+        let states = [None, Some(State::Md5), Some(State::WrappedMd5), Some(State::Migrated), Some(State::Expired)];
+        for (i, kind) in AuditKind::ALL.into_iter().enumerate() {
+            let event = ev(i as u64, &format!("user{i}"), Some("10.0.0.1"), kind, states[i % states.len()]);
+            s.append_audit(event.clone()).unwrap();
+            expected.push(event);
+        }
+        // Hostile text, a capped multi-byte name and a missing IP are stored as given.
+        let hostile = ev(100, "x'; DROP TABLE audit;--", Some("'; --"), AuditKind::LoginUnknownUser, None);
+        let capped = ev(101, &("\u{e9}".repeat(100)), None, AuditKind::LoginUnknownUser, None);
+        assert_eq!(capped.username().len(), 128);
+        for event in [hostile, capped] {
+            s.append_audit(event.clone()).unwrap();
+            expected.push(event);
+        }
+
+        // An audited single write stores the record and the event.
+        let one = ev(200, "bob", Some("10.0.0.2"), AuditKind::LoginMigrated, Some(State::Md5));
+        s.put_user_audited("bob", rec(State::Migrated, "h", 0, 0, 200), one.clone()).unwrap();
+        expected.push(one);
+        assert_eq!(get(s, "bob"), Some(("h".to_string(), State::Migrated, 0, 0, 200)));
+
+        // An audited batch stores every record and every event, events in the given order.
+        let batch = vec![
+            ("a".to_string(), rec(State::Expired, "", 0, 0, 0)),
+            ("b".to_string(), rec(State::Expired, "", 0, 0, 0)),
+        ];
+        let events = vec![
+            ev(300, "a", None, AuditKind::DormantExpired, Some(State::Md5)),
+            ev(300, "b", None, AuditKind::DormantExpired, Some(State::Md5)),
+        ];
+        s.put_users_audited(batch, events.clone()).unwrap();
+        expected.extend(events);
+        assert_eq!(s.count_in_state(State::Expired).unwrap(), 2);
+        s.put_users_audited(Vec::new(), Vec::new()).unwrap();
+
+        let expected: Vec<AuditRecord> =
+            expected.into_iter().enumerate().map(|(i, event)| AuditRecord { id: i as u64 + 1, event }).collect();
+        assert_eq!(s.audit_count().unwrap(), expected.len());
+        assert_eq!(all_audit(s), expected);
+        // recent_audit(n) returns the newest n events, oldest first.
+        assert_eq!(s.recent_audit(2).unwrap(), expected[expected.len() - 2..]);
+        assert_eq!(s.recent_audit(expected.len() + 10).unwrap(), expected);
+        assert!(s.recent_audit(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_store_audit_conformance() {
+        audit_conformance(&MemoryStore::default());
+    }
+
+    #[test]
+    fn sqlite_store_audit_conformance() {
+        let db = TempDb::new("audit-conformance");
+        audit_conformance(&db.open());
+    }
+
+    // ---------- n) schema version 2 and the upgrade ----------
+    /// The version 1 schema exactly as tag v0.0.5-sqlite-store created it.
+    const V1_SCHEMA: &str = "
+CREATE TABLE users (
+    name         TEXT    NOT NULL PRIMARY KEY,
+    hash         TEXT    NOT NULL,
+    state        TEXT    NOT NULL CHECK (state IN ('md5', 'wrapped', 'migrated', 'expired')),
+    failures     INTEGER NOT NULL CHECK (failures >= 0 AND failures <= 4294967295),
+    next_allowed INTEGER NOT NULL CHECK (next_allowed >= 0),
+    last_login   INTEGER NOT NULL CHECK (last_login >= 0)
+) STRICT;
+CREATE INDEX users_by_state ON users (state);
+PRAGMA user_version = 1;
+";
+
+    /// Builds a version 1 file with two users, the way the previous release left it.
+    fn make_v1_file(db: &TempDb) {
+        let raw = db.raw();
+        raw.execute_batch(V1_SCHEMA).unwrap();
+        raw.execute_batch(
+            "INSERT INTO users VALUES ('alice', '5f4dcc3b5aa765d61d8327deb882cf99', 'md5', 2, 50, 10);
+             INSERT INTO users VALUES ('bob', '$argon2id$x', 'migrated', 0, 0, 20);",
+        )
+        .unwrap();
+    }
+
+    fn user_version(db: &TempDb) -> i64 {
+        db.raw().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
+    }
+
+    /// Names of the schema objects of the given type that belong to the audit table.
+    fn audit_objects(db: &TempDb, kind: &str) -> Vec<String> {
+        let raw = db.raw();
+        let mut stmt = raw
+            .prepare("SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = 'audit' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap();
+        let rows = stmt.query_map(params![kind], |r| r.get(0)).unwrap();
+        rows.collect::<Result<Vec<String>, _>>().unwrap()
+    }
+
+    #[test]
+    fn new_file_is_schema_version_2() {
+        let db = TempDb::new("v2");
+        drop(db.open());
+        assert_eq!(user_version(&db), 2);
+        assert_eq!(audit_objects(&db, "table"), ["audit"]);
+        assert_eq!(audit_objects(&db, "index"), ["audit_by_ip_ts", "audit_by_username_ts"]);
+        assert_eq!(audit_objects(&db, "trigger"), ["audit_no_delete", "audit_no_replace", "audit_no_update"]);
+        // Opening again changes nothing.
+        let s = db.open();
+        assert_eq!(user_version(&db), 2);
+        assert_eq!(s.audit_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn version_1_file_upgrades_and_keeps_users() {
+        let db = TempDb::new("upgrade");
+        make_v1_file(&db);
+        assert_eq!(user_version(&db), 1);
+        let s = db.open();
+        assert_eq!(user_version(&db), 2);
+        assert_eq!(audit_objects(&db, "trigger").len(), 3);
+        assert_eq!(get(&s, "alice"), Some(("5f4dcc3b5aa765d61d8327deb882cf99".to_string(), State::Md5, 2, 50, 10)));
+        assert_eq!(get(&s, "bob"), Some(("$argon2id$x".to_string(), State::Migrated, 0, 0, 20)));
+        assert_eq!(s.user_count().unwrap(), 2);
+        assert_eq!(s.audit_count().unwrap(), 0);
+        // The upgraded file takes audited writes, and they survive a reopen.
+        let event = ev(30, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Md5));
+        s.put_user_audited("alice", rec(State::Md5, "5f4dcc3b5aa765d61d8327deb882cf99", 3, 60, 10), event.clone()).unwrap();
+        drop(s);
+        let s = db.open();
+        assert_eq!(all_audit(&s), [AuditRecord { id: 1, event }]);
+        assert_eq!(get(&s, "alice").unwrap().2, 3);
+    }
+
+    #[test]
+    fn failed_upgrade_leaves_version_1() {
+        let db = TempDb::new("bad-upgrade");
+        make_v1_file(&db);
+        // A stray table named audit makes the upgrade fail half-way.
+        db.raw().execute_batch("CREATE TABLE audit (x INTEGER);").unwrap();
+        assert!(matches!(SqliteStore::open(&db.path), Err(StoreError::Corrupt)));
+        assert_eq!(user_version(&db), 1);
+        assert!(audit_objects(&db, "index").is_empty());
+        assert!(audit_objects(&db, "trigger").is_empty());
+        let users: i64 = db.raw().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!(users, 2);
+    }
+
+    // ---------- o) the audit table is append-only ----------
+    /// A store with three events (ids 1, 2, 3) and a raw connection to the same file.
+    fn seeded_audit(tag: &str) -> (TempDb, SqliteStore) {
+        let db = TempDb::new(tag);
+        let s = db.open();
+        for i in 0..3 {
+            s.append_audit(ev(i, &format!("u{i}"), Some(IP), AuditKind::LoginUnknownUser, None)).unwrap();
+        }
+        (db, s)
+    }
+
+    #[test]
+    fn raw_update_of_audit_rows_fails() {
+        let (db, s) = seeded_audit("no-update");
+        let before = all_audit(&s);
+        let raw = db.raw();
+        assert!(raw.execute("UPDATE audit SET username = 'forged' WHERE id = 2", []).is_err());
+        assert!(raw.execute("UPDATE audit SET ts = 0", []).is_err());
+        assert!(raw
+            .execute(
+                "INSERT INTO audit (id, ts, username, kind) VALUES (2, 9, 'forged', 'login_unknown_user') \
+                 ON CONFLICT (id) DO UPDATE SET username = excluded.username",
+                [],
+            )
+            .is_err());
+        assert_eq!(all_audit(&s), before);
+    }
+
+    #[test]
+    fn raw_delete_of_audit_rows_fails() {
+        let (db, s) = seeded_audit("no-delete");
+        let before = all_audit(&s);
+        let raw = db.raw();
+        assert!(raw.execute("DELETE FROM audit WHERE id = 2", []).is_err());
+        assert!(raw.execute("DELETE FROM audit", []).is_err());
+        assert_eq!(all_audit(&s), before);
+    }
+
+    #[test]
+    fn replace_of_an_existing_audit_id_fails_but_ordinary_inserts_work() {
+        let (db, s) = seeded_audit("no-replace");
+        let before = all_audit(&s);
+        let raw = db.raw();
+        // Without the audit_no_replace trigger, these would delete row 2 and insert a forged one.
+        for sql in [
+            "INSERT OR REPLACE INTO audit (id, ts, username, kind) VALUES (2, 9, 'forged', 'login_unknown_user')",
+            "REPLACE INTO audit (id, ts, username, kind) VALUES (2, 9, 'forged', 'login_unknown_user')",
+        ] {
+            assert!(raw.execute(sql, []).is_err(), "{sql}");
+        }
+        assert_eq!(all_audit(&s), before);
+        // Ordinary inserts are not blocked: through the store (no id), raw with no id, and raw with a new id.
+        s.append_audit(ev(10, "ok1", None, AuditKind::LoginUnknownUser, None)).unwrap();
+        raw.execute("INSERT INTO audit (ts, username, kind) VALUES (11, 'ok2', 'login_unknown_user')", []).unwrap();
+        raw.execute("INSERT INTO audit (id, ts, username, kind) VALUES (50, 12, 'ok3', 'login_unknown_user')", []).unwrap();
+        let after = all_audit(&s);
+        assert_eq!(after[..3], before[..]);
+        let tail: Vec<(u64, &str)> = after[3..].iter().map(|r| (r.id, r.event.username())).collect();
+        assert_eq!(tail, [(4, "ok1"), (5, "ok2"), (50, "ok3")]);
+    }
+
+    #[test]
+    fn audit_check_constraints_reject_bad_rows() {
+        let (db, s) = seeded_audit("audit-check");
+        let raw = db.raw();
+        let long = "u".repeat(129);
+        let long_ip = "9".repeat(65);
+        // (ts, username, ip, kind, state_at_time)
+        type Row<'a> = (i64, &'a str, Option<&'a str>, &'a str, Option<&'a str>);
+        let bad: [Row; 5] = [
+            (0, "u", None, "login_hacked", None),
+            (0, "u", None, "LoginUnknownUser", None),
+            (0, &long, None, "login_unknown_user", None),
+            (0, "u", Some(&long_ip), "login_unknown_user", None),
+            (-1, "u", None, "login_unknown_user", Some("md5")),
+        ];
+        for (ts, name, ip, kind, state) in bad {
+            assert!(
+                raw.execute(
+                    "INSERT INTO audit (ts, username, ip, kind, state_at_time) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![ts, name, ip, kind, state]
+                )
+                .is_err(),
+                "{kind} {}",
+                name.len()
+            );
+        }
+        assert!(raw
+            .execute("INSERT INTO audit (ts, username, kind, state_at_time) VALUES (0, 'u', 'login_unknown_user', 'gone')", [])
+            .is_err());
+        assert_eq!(s.audit_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn unknown_audit_kind_read_back_is_corrupt() {
+        let (db, s) = seeded_audit("audit-corrupt");
+        let raw = db.raw();
+        raw.pragma_update(None, "ignore_check_constraints", true).unwrap();
+        raw.execute("INSERT INTO audit (ts, username, kind) VALUES (5, 'u', 'login_hacked')", []).unwrap();
+        assert_eq!(s.recent_audit(10), Err(StoreError::Corrupt));
+        assert_eq!(s.audit_count().unwrap(), 4);
+    }
+
+    // ---------- p) audited writes are atomic ----------
+    /// Adds a test-only trigger that aborts any audit insert for the username 'boom'.
+    fn reject_boom_events(db: &TempDb) {
+        db.raw()
+            .execute_batch(
+                "CREATE TRIGGER reject_boom_event BEFORE INSERT ON audit WHEN NEW.username = 'boom' \
+                 BEGIN SELECT RAISE(ABORT, 'rejected by test trigger'); END;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn failing_audit_insert_leaves_user_unchanged() {
+        let db = TempDb::new("audit-atomic-1");
+        let s = db.open();
+        let keep_before = seed_keep(&s);
+        reject_boom_events(&db);
+        let boom = ev(1, "boom", None, AuditKind::LoginBadPassword, Some(State::Md5));
+        assert!(s.put_user_audited("keep", rec(State::Migrated, "changed", 9, 9, 9), boom.clone()).is_err());
+        assert!(s.put_user_audited("new", rec(State::Md5, "n", 0, 0, 0), boom.clone()).is_err());
+        assert_eq!(get(&s, "keep"), keep_before);
+        assert!(s.get_user("new").unwrap().is_none());
+        assert_eq!(s.audit_count().unwrap(), 0);
+        // The same in a batch: the first event is fine, the second is rejected, so nothing at all is written.
+        let batch = vec![
+            ("a".to_string(), rec(State::Md5, "a", 0, 0, 0)),
+            ("keep".to_string(), rec(State::Migrated, "changed", 9, 9, 9)),
+        ];
+        let events = vec![ev(2, "a", None, AuditKind::DormantExpired, Some(State::Md5)), boom];
+        assert!(s.put_users_audited(batch, events).is_err());
+        assert_no_partial_writes(&s, &keep_before);
+        assert_eq!(s.audit_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn unrepresentable_value_leaves_no_audit_row() {
+        let db = TempDb::new("audit-atomic-2");
+        let s = db.open();
+        let keep_before = seed_keep(&s);
+        let event = ev(1, "keep", None, AuditKind::LoginBadPassword, Some(State::Md5));
+        // A record value above i64::MAX: the event is not written.
+        assert!(s.put_user_audited("keep", rec(State::Md5, "changed", 1, u64::MAX, 1), event.clone()).is_err());
+        // An event timestamp above i64::MAX: the record is not written.
+        let bad_ts = ev(u64::MAX, "keep", None, AuditKind::LoginBadPassword, Some(State::Md5));
+        assert!(s.put_user_audited("keep", rec(State::Md5, "changed", 1, 2, 1), bad_ts.clone()).is_err());
+        assert!(s.append_audit(bad_ts.clone()).is_err());
+        assert_eq!(get(&s, "keep"), keep_before);
+        assert_eq!(s.audit_count().unwrap(), 0);
+        // The same in a batch, for both kinds of bad value.
+        let batch = vec![
+            ("a".to_string(), rec(State::Md5, "a", 0, 0, 0)),
+            ("bad".to_string(), rec(State::Md5, "b", 0, u64::MAX, 0)),
+        ];
+        assert!(s.put_users_audited(batch, vec![event.clone()]).is_err());
+        let batch = vec![("a".to_string(), rec(State::Md5, "a", 0, 0, 0))];
+        assert!(s.put_users_audited(batch, vec![event, bad_ts]).is_err());
+        assert_no_partial_writes(&s, &keep_before);
+        assert_eq!(s.audit_count().unwrap(), 0);
+    }
+
+    // ---------- q) engine on SQLite ----------
+    #[test]
+    fn engine_audit_sequence_survives_reopen() {
+        let db = TempDb::new("engine-audit");
+        let ip9 = "10.0.0.9";
+        let expected = {
+            let mut e = Engine::with_store(policy(DormantStrategy::Expire, 100_000), db.open());
+            e.import_md5_hash("alice", &md5_hex(PW), 0).unwrap();
+            e.import_md5_hash("bob", &md5_hex(PW), 0).unwrap();
+            e.import_md5_hash("carol", &md5_hex(PW), 0).unwrap();
+            e.login("alice", "wrong", IP, 100).unwrap();
+            e.login("alice", PW, IP, 101).unwrap();
+            e.login("alice", PW, IP, 102).unwrap();
+            e.login("alice", PW, IP, 103).unwrap();
+            e.login("ghost", "x", ip9, 104).unwrap();
+            e.login("bob", PW, IP, 100_000).unwrap();
+            e.login("bob", PW, IP, 100_001).unwrap();
+            e.reset_password("bob", "new-pw", 100_002).unwrap();
+            assert_eq!(e.expire_dormant(100_003).unwrap(), 1);
+            vec![
+                ev(0, "alice", None, AuditKind::AccountImported, None),
+                ev(0, "bob", None, AuditKind::AccountImported, None),
+                ev(0, "carol", None, AuditKind::AccountImported, None),
+                ev(100, "alice", Some(IP), AuditKind::LoginBadPassword, Some(State::Md5)),
+                ev(101, "alice", Some(IP), AuditKind::LoginBlockedAccountThrottle, Some(State::Md5)),
+                ev(102, "alice", Some(IP), AuditKind::LoginMigrated, Some(State::Md5)),
+                ev(103, "alice", Some(IP), AuditKind::LoginSucceeded, Some(State::Migrated)),
+                ev(104, "ghost", Some(ip9), AuditKind::LoginUnknownUser, None),
+                ev(100_000, "bob", Some(IP), AuditKind::LoginBlockedExpired, Some(State::Md5)),
+                ev(100_001, "bob", Some(IP), AuditKind::LoginBlockedExpired, Some(State::Expired)),
+                ev(100_002, "bob", None, AuditKind::PasswordReset, Some(State::Expired)),
+                ev(100_003, "carol", None, AuditKind::DormantExpired, Some(State::Md5)),
+            ]
+        };
+        let expected: Vec<AuditRecord> =
+            expected.into_iter().enumerate().map(|(i, event)| AuditRecord { id: i as u64 + 1, event }).collect();
+        let s = db.open();
+        assert_eq!(all_audit(&s), expected);
+        // Logging continues after the reopen, with the next id.
+        let mut e = Engine::with_store(policy(DormantStrategy::Expire, 100_000), s);
+        e.login("bob", "new-pw", IP, 100_004).unwrap();
+        let s = db.open();
+        assert_eq!(s.audit_count().unwrap(), 13);
+        assert_eq!(
+            s.recent_audit(1).unwrap(),
+            [AuditRecord { id: 13, event: ev(100_004, "bob", Some(IP), AuditKind::LoginSucceeded, Some(State::Migrated)) }]
+        );
+    }
+
+    // ---------- r) concurrent audit appends ----------
+    #[test]
+    fn concurrent_audit_appends_with_separate_connections() {
+        const THREADS: usize = 4;
+        const APPENDS: usize = 50;
+        const AUDITED: usize = 10;
+        const BATCH: usize = 5;
+        let per_thread = APPENDS + AUDITED + BATCH;
+        let db = TempDb::new("concurrent-audit");
+        let start = Instant::now();
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let path = db.path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || -> Result<(), StoreError> {
+                    barrier.wait(); // every thread opens the new file at the same moment
+                    let s = SqliteStore::open(&path)?;
+                    let name = format!("t{t}");
+                    let mut seq = 0u64;
+                    for _ in 0..APPENDS {
+                        s.append_audit(ev(seq, &name, Some(IP), AuditKind::LoginUnknownUser, None))?;
+                        seq += 1;
+                    }
+                    for i in 0..AUDITED {
+                        let event = ev(seq, &name, Some(IP), AuditKind::LoginBadPassword, Some(State::Md5));
+                        s.put_user_audited(&format!("{name}-u{i}"), rec(State::Md5, "h", 1, 2, 0), event)?;
+                        seq += 1;
+                    }
+                    let batch = (0..BATCH).map(|i| (format!("{name}-b{i}"), rec(State::Expired, "", 0, 0, 0))).collect();
+                    let events = (0..BATCH as u64)
+                        .map(|i| ev(seq + i, &name, None, AuditKind::DormantExpired, Some(State::Md5)))
+                        .collect();
+                    s.put_users_audited(batch, events)
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), Ok(()));
+        }
+        eprintln!("concurrent_audit_appends_with_separate_connections: {:.2?}", start.elapsed());
+        let s = db.open();
+        let all = all_audit(&s);
+        assert_eq!(all.len(), THREADS * per_thread);
+        assert_eq!(s.audit_count().unwrap(), THREADS * per_thread);
+        assert_eq!(s.user_count().unwrap(), THREADS * (AUDITED + BATCH));
+        // Ids are strictly increasing, from 1 with no gaps, and each thread's events keep their own order.
+        let ids: Vec<u64> = all.iter().map(|r| r.id).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(ids, (1..=(THREADS * per_thread) as u64).collect::<Vec<_>>());
+        for t in 0..THREADS {
+            let name = format!("t{t}");
+            let seqs: Vec<u64> = all.iter().filter(|r| r.event.username() == name).map(|r| r.event.ts()).collect();
+            assert_eq!(seqs, (0..per_thread as u64).collect::<Vec<_>>(), "{name}");
+        }
+    }
+
+    // ---------- s) no plaintext password reaches the files ----------
+    #[test]
+    fn plaintext_password_never_reaches_the_database_files() {
+        const CANARY: &str = "Canary-Pw-7f3a9c!";
+        const WRONG: &str = "Canary-Wrong-91b2e4";
+        const RESET: &str = "Canary-Reset-5d8e1f";
+        let db = TempDb::new("plaintext");
+        let contains = |bytes: &[u8], needle: &str| bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
+        // Returns how many files it scanned, and whether the stored username was seen (proof the scan sees text).
+        let scan = |when: &str| {
+            let (mut scanned, mut saw_name) = (0, false);
+            for suffix in ["", "-wal"] {
+                let Ok(bytes) = std::fs::read(db.with_suffix(suffix)) else { continue };
+                scanned += 1;
+                saw_name |= contains(&bytes, "canary-user");
+                for secret in [CANARY, WRONG, RESET] {
+                    assert!(!contains(&bytes, secret), "a plaintext password is in the file{suffix} ({when})");
+                }
+            }
+            (scanned, saw_name)
+        };
+        {
+            let mut e = Engine::with_store(policy(DormantStrategy::Expire, 100_000), db.open());
+            e.import_md5_hash("canary-user", &md5_hex(CANARY), 0).unwrap();
+            e.import_md5_hash("canary-user2", &md5_hex(CANARY), 0).unwrap();
+            e.login("canary-user", WRONG, IP, 100).unwrap();
+            e.login("canary-user", CANARY, IP, 101).unwrap();
+            e.login("canary-user", CANARY, IP, 102).unwrap();
+            e.login("canary-user", CANARY, IP, 103).unwrap();
+            e.login("ghost", CANARY, IP, 104).unwrap();
+            e.login("canary-user2", CANARY, IP, 100_000).unwrap();
+            e.reset_password("canary-user2", RESET, 100_001).unwrap();
+            e.login("canary-user2", RESET, IP, 100_002).unwrap();
+            assert_eq!(db.open().audit_count().unwrap(), 10);
+            // While the store is open, the recent writes are in the -wal file.
+            let wal = std::fs::metadata(db.with_suffix("-wal")).unwrap().len();
+            assert!(wal > 0);
+            assert_eq!(scan("while open"), (2, true));
+        }
+        let (scanned, saw_name) = scan("after close");
+        assert!(scanned >= 1);
+        assert!(saw_name, "the username was not found, so the scan is not seeing stored text");
+    }
 }
