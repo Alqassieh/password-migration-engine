@@ -49,6 +49,7 @@
 ## (c) Outlines
 **README.md** (LF, like the current one; it replaces the current 64 lines, whose demo instructions are kept in "Quick start"):
 1. Title + one-line what-it-is.
+   - A marked line `<!-- TODO: Origins/attribution: waiting for the repo owner -->` (no credit text, no LICENSE, no guessing; per your decision).
 2. Why it matters (3 lines).
 3. The problem (one paragraph: a legacy unsalted MD5 table; migrating without forcing resets).
 4. Architecture: Mermaid (CLI → Engine{login, admission gate, policy} → Store trait → MemoryStore | SqliteStore(v3, audit triggers); kdf strict parser).
