@@ -44,7 +44,7 @@ button { font: inherit; font-weight: 600; padding: 0.55rem 1.1rem; border-radius
 button.secondary { background: transparent; color: var(--ink); border-color: var(--line); }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 
-.dash { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; transition: opacity 0.2s; }
+.dash { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 1rem; transition: opacity 0.2s; }
 .dash.stale { opacity: 0.5; }
 .wide, .toolbar { grid-column: 1 / -1; }
 .toolbar { display: flex; justify-content: flex-end; }

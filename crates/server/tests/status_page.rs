@@ -97,6 +97,13 @@ fn static_files_have_no_inline_script_or_external_url() {
 }
 
 #[test]
+fn app_js_shows_a_zero_time_as_not_recorded() {
+    // Imported accounts carry ts 0 (no recorded login); the page must not show it as a 1970 date.
+    let app_js = FILES[1].1;
+    assert!(app_js.contains(r#"ts === 0 ? "not recorded""#), "app.js lost its zero-time handling");
+}
+
+#[test]
 fn static_files_are_under_300_lines_in_total() {
     let total: usize = FILES.iter().map(|(_, text)| text.lines().count()).sum();
     assert!(total < 300, "{total} lines");

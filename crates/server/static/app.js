@@ -22,7 +22,7 @@ function later(fn, ms) { clearTimeout(timer); timer = setTimeout(() => { timer =
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const num = (v) => (isNum(v) ? v.toLocaleString() : "–");
-const when = (ts) => (isNum(ts) ? new Date(ts * 1000).toLocaleString() : "–");
+const when = (ts) => (ts === 0 ? "not recorded" : isNum(ts) ? new Date(ts * 1000).toLocaleString() : "–"); // imports carry ts 0
 const label = (kind) => { const s = String(kind).replace(/_/g, " "); return s.charAt(0).toUpperCase() + s.slice(1); };
 const show = (id, value) => { $(id).textContent = value; };
 

@@ -15,7 +15,9 @@ crate. No entry that was already there changed version.
 - **Feature flags:** every direct dependency is declared with `default-features = false` and only the features
   it needs. They are listed in `crates/server/Cargo.toml`.
 
-## The 26 new crates
+## The 26 new crates, and `subtle`
+`subtle` is a direct dependency of `server` but not a new lock entry: it was already in `Cargo.lock` through argon2, at the same version. The other 26 rows are the new entries.
+
 | Crate | Version | Licence | Released | Yanked | Direct or transitive | Why |
 |---|---|---|---|---|---|---|
 | hyper | 1.13.0 | MIT | 2026-11-23 | no | direct | HTTP/1.1 parsing and framing; header read timeout, buffer and header limits |
