@@ -45,13 +45,17 @@ cargo run --release -- inspect user0003 --day 7  # simulate 7 days (about a minu
 cargo run --release -- tune                      # recommends Argon2id parameters for this machine; reads and changes nothing
 cargo run --release -- export --db john_demo/accounts.db --count 50   # NEW SQLite file, real logins, hash slices
 cargo run -- seed --db demo.db --count 100      # NEW owner-only SQLite file: 100 synthetic md5 accounts, no logins
+export PME_ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')   # admin token, 48 characters
 cargo run --release -- serve --db demo.db        # HTTP login server on 127.0.0.1:8080 (POST /login); Ctrl-C stops it
+scripts/demo-traffic.sh http://127.0.0.1:8080 40 # second terminal: 40 logins (7 in 10 right password, 2 wrong, 1 unknown user)
+# status page: http://127.0.0.1:8080/admin/ (paste the token; print it with: echo "$PME_ADMIN_TOKEN")
 cargo run -- help                                # every command and option
 ```
 
 - **Data:** the synthetic accounts and their plaintext passwords are in `user_table.csv` and `sim_credentials.csv` (simulation only).
 - **Speed:** use `--release` for `inspect --day N`; a debug build simulates at OWASP cost very slowly (more than 10 minutes for 7 days here).
 - **`export`:** refuses an existing database file. Without `--count` it exports all 2500 accounts, which took 64.7 s in the measured run.
+- **Status page:** `/admin/` needs the admin token (`PME_ADMIN_TOKEN`, at least 32 characters) and works only from loopback unless `serve` is given `--admin-allow-remote`.
 - **The offline-attack measurement:** reproduce it with [docs/evidence/commands.txt](docs/evidence/commands.txt).
 - **`serve`:** needs an existing database (from `seed`) and never creates, imports or migrates accounts itself; only a correct login migrates one. Opening a schema v1 or v2 file upgrades it to v3 (the same as every other command that opens a database), and the startup banner shows the schema version. The server is still being built (Phase 2); its added dependencies are listed in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).
 

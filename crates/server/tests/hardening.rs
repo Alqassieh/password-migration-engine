@@ -188,6 +188,9 @@ fn every_response_has_the_three_security_headers() {
         ("/admin/status", 404, send(tokenless.addr, &admin_request("GET", Some(TOKEN)))),
         ("/admin/status", 405, send(ok.addr, &admin_request("POST", Some(TOKEN)))),
         ("/admin/status", 503, send(failing.addr, &admin_request("GET", Some(TOKEN)))),
+        ("/admin/", 200, send(ok.addr, b"GET /admin/ HTTP/1.1\r\nHost: t\r\n\r\n")),
+        ("/admin/app.js", 200, send(ok.addr, b"GET /admin/app.js HTTP/1.1\r\nHost: t\r\n\r\n")),
+        ("/admin/style.css", 200, send(ok.addr, b"GET /admin/style.css HTTP/1.1\r\nHost: t\r\n\r\n")),
     ];
     // 429 on both routes: the login IP throttle (unknown names), then the admin throttle.
     let throttle = start_with(memory_engine(&[]), 2, with_token(), "127.0.0.1:0");

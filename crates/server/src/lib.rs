@@ -11,6 +11,7 @@
 mod admin;
 mod http;
 mod login;
+mod static_files;
 
 pub use admin::{
     admin_peer_allowed, AdminSetting, AdminToken, ADMIN_FAILURE_WINDOW, ADMIN_FREE_FAILURES, ADMIN_MAX_BACKOFF,
@@ -249,6 +250,8 @@ where
         "/login" => http::method_not_allowed("POST"),
         // Any method: the method is checked only after the admin checks, so the route is not revealed.
         "/admin/status" => admin::status(req, peer, app).await,
+        // The status page: gated like /admin/status, but without the token (the page holds no secret).
+        path @ ("/admin/" | "/admin/app.js" | "/admin/style.css") => static_files::serve(path, req.method(), peer, &app.config),
         _ => http::not_found(),
     }
 }

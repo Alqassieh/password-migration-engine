@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Password migration status</title>
+<link rel="stylesheet" href="/admin/style.css">
+<script src="/admin/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div><h1>Password migration</h1><p class="muted">MD5 to Argon2id, read-only status</p></div>
+  <dl class="clock">
+    <div><dt>Server time</dt><dd id="server-time">not connected</dd></div>
+    <div><dt>Last updated</dt><dd id="updated">never</dd></div>
+  </dl>
+</header>
+<main>
+  <p id="state" class="state" data-kind="idle" role="status" aria-live="polite">Enter the admin token</p>
+  <form id="connect" class="card connect">
+    <label for="token">Admin token</label>
+    <div class="row">
+      <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <button type="submit">Connect</button>
+    </div>
+    <p class="muted small">Kept only in this tab's session storage, and sent only in the Authorization header.</p>
+  </form>
+  <div id="dash" class="dash" hidden>
+    <div class="toolbar"><button id="forget" type="button" class="secondary">Forget token</button></div>
+    <section class="card wide" aria-labelledby="h-progress">
+      <h2 id="h-progress">Migration progress</h2>
+      <p class="headline"><strong id="percent">0.0%</strong> <span class="muted">of <span id="n-total">0</span> accounts migrated to Argon2id</span></p>
+      <progress id="progress" max="100" value="0" aria-labelledby="h-progress">0.0%</progress>
+      <ul class="counters">
+        <li class="s-md5"><span class="label">MD5, not yet migrated</span><span class="value" id="n-md5">0</span></li>
+        <li class="s-wrapped"><span class="label">Wrapped</span><span class="value" id="n-wrapped">0</span></li>
+        <li class="s-migrated"><span class="label">Migrated</span><span class="value" id="n-migrated">0</span></li>
+        <li class="s-expired"><span class="label">Expired</span><span class="value" id="n-expired">0</span></li>
+      </ul>
+    </section>
+    <section class="card" aria-labelledby="h-gate">
+      <h2 id="h-gate">Login gate</h2>
+      <p class="big"><span id="in-flight">0</span> <span class="muted unit">of <span id="capacity">0</span> slots in use</span></p>
+      <p>Logins shed with 429 since start: <strong id="shed">0</strong></p>
+    </section>
+    <section class="card" aria-labelledby="h-audit">
+      <h2 id="h-audit">Audit log</h2>
+      <p class="big"><span id="audit-total">0</span> <span class="muted unit">rows</span></p>
+      <div class="scroll" tabindex="0" aria-labelledby="h-audit">
+        <table class="kinds">
+          <thead><tr><th scope="col">Kind</th><th scope="col" class="n">Count</th><th scope="col">Share</th></tr></thead>
+          <tbody id="kinds"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="card wide" aria-labelledby="h-recent">
+      <h2 id="h-recent">Recent events, newest first</h2>
+      <div class="scroll" tabindex="0" aria-labelledby="h-recent">
+        <table class="events">
+          <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Username</th><th scope="col">IP</th><th scope="col">State</th></tr></thead>
+          <tbody id="events"></tbody>
+        </table>
+      </div>
+      <p id="no-events" class="empty" hidden>No events yet.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>
