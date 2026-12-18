@@ -57,6 +57,17 @@ fn non_loopback_ip() -> Option<IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
+/// `non_loopback_ip`, for a test that needs one. Without such an address the test is skipped locally (it prints
+/// SKIPPED and passes), but FAILS when the `CI` environment variable is set, so CI can never skip it silently.
+fn required_non_loopback_ip(test: &str) -> Option<IpAddr> {
+    let ip = non_loopback_ip();
+    if ip.is_none() {
+        assert!(std::env::var_os("CI").is_none(), "{test}: CI is set but this machine has no non-loopback address");
+        eprintln!("SKIPPED ({test}): this machine has no non-loopback address");
+    }
+    ip
+}
+
 fn via(ip: IpAddr, server: &TestServer) -> SocketAddr {
     SocketAddr::new(ip, server.addr.port())
 }
@@ -82,8 +93,7 @@ fn admin_is_404_when_token_unset_or_short() {
 
 #[test]
 fn admin_is_404_for_non_loopback_peer_without_flag() {
-    let Some(ip) = non_loopback_ip() else {
-        eprintln!("SKIPPED: this machine has no non-loopback address");
+    let Some(ip) = required_non_loopback_ip("admin_is_404_for_non_loopback_peer_without_flag") else {
         return;
     };
     let local = start_with(memory_engine(&["a"]), 2, config(Some(TOKEN), false), "0.0.0.0:0");
@@ -156,7 +166,7 @@ fn admin_failures_are_throttled_per_peer() {
     req.extend_from_slice(login);
     assert_eq!(send(me, &req).status, 200);
     // Another peer is not affected.
-    if let Some(ip) = non_loopback_ip() {
+    if let Some(ip) = required_non_loopback_ip("admin_failures_are_throttled_per_peer") {
         assert_eq!(status(via(ip, &server), Some(&bearer(TOKEN))).status, 200);
     }
     // After the backoff the right token works again.
@@ -362,7 +372,7 @@ fn wrong_method_is_405_only_after_404_and_auth_checks() {
     let r = request(on.addr, "POST", "/admin/status", Some(&bearer(TOKEN)));
     assert_eq!((r.status, r.header("allow").as_deref()), (405, Some("GET")));
     assert_eq!(status(on.addr, Some(&bearer(TOKEN))).status, 200);
-    if let Some(ip) = non_loopback_ip() {
+    if let Some(ip) = required_non_loopback_ip("wrong_method_is_405_only_after_404_and_auth_checks") {
         let remote_off = start_with(memory_engine(&["a"]), 2, config(Some(TOKEN), false), "0.0.0.0:0");
         assert_eq!(request(via(ip, &remote_off), "POST", "/admin/status", Some(&bearer(TOKEN))).status, 404);
     }

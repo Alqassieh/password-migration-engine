@@ -251,3 +251,60 @@ fn serve_binary_warns_on_0_0_0_0() {
         assert!(!text.contains(TOKEN) && !text.contains("MARKER"), "the token leaked: {text}");
     }
 }
+
+/// One raw request; a reset after an early answer (for example 413 with the body unread) ends the reply.
+fn raw(port: u16, request: &[u8]) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let _ = s.write_all(request);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !out.is_empty() => break,
+            Err(e) => panic!("read failed: {e}"),
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+// ---------- S4: secrets stay out of the output ----------
+
+#[cfg(unix)]
+#[test]
+fn secrets_never_reach_stdout_or_stderr() {
+    const TOKEN: &str = "TOKENMARKER-0123456789-abcdefghijklmnop";
+    const PASSWORD: &str = "PASSWORDMARKER-zyxw";
+    let tmp = TempDir::new("secrets");
+    let path = tmp.0.join("accounts.db");
+    assert_eq!(seed(&path, "3").status.code(), Some(0));
+    let served = serve(&["--db", path.to_str().unwrap(), "--port", "0"], Some(TOKEN));
+    let port = served.port();
+    let login = |body: &str, content_type: &str| {
+        raw(port, format!("POST /login HTTP/1.1\r\nHost: t\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+    };
+    let status = |token: &str| raw(port, format!("GET /admin/status HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {token}\r\n\r\n").as_bytes());
+    let replies = [
+        (login(&format!(r#"{{"username":"user0001","password":"{PASSWORD}"}}"#), "application/json"), "401"),
+        (login(&format!(r#"{{"username":"user0001","password":"{PASSWORD}","x":"{PASSWORD}"}}"#), "application/json"), "400"),
+        (login(&format!(r#"{{"username":"user0001","password":{PASSWORD}}}"#), "application/json"), "400"),
+        (login(&format!(r#"{{"username":"user0001","password":"{PASSWORD}{}"}}"#, "p".repeat(5000)), "application/json"), "413"),
+        (login(&format!(r#"{{"username":"user0001","password":"{PASSWORD}"}}"#), "text/plain"), "415"),
+        (status(&format!("{TOKEN}-wrong")), "401"),
+        (status(PASSWORD), "401"),
+        (status(TOKEN), "200"),
+    ];
+    for (reply, code) in &replies {
+        assert!(reply.starts_with(&format!("HTTP/1.1 {code} ")), "expected {code}: {reply}");
+        assert!(!reply.contains("MARKER"), "a secret came back in a response: {reply}");
+    }
+    let banner = served.banner.join("\n");
+    let (code, rest, err) = served.interrupt();
+    assert_eq!(code, Some(0));
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+    for text in [&banner, &rest, &err] {
+        assert!(!text.contains("MARKER"), "a secret reached the output: {text}");
+    }
+}
