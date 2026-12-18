@@ -30,7 +30,7 @@ Every "tested" statement below names the tests. Run them with `cargo test --work
 **Controls:**
 - **One public answer:** `PublicOutcome` gives the same `Denied` for all four cases.
 - **Account backoff:** doubles on each failure and resets on success.
-- **IP throttle:** every denied answer is charged to the IP exactly as an unknown name is.
+- **IP throttle:** every denied answer is charged to the IP exactly as an unknown name is. Within the hour-long window, the first 6 failures from one IP are answered normally; the 6th starts a backoff (2 s, then doubling up to 1 hour), so the 7th attempt is refused (over HTTP: 429).
 - **Dummy check:** unknown, locked (backoff) and expired accounts still run one Argon2 check (a dummy), so each path has a fixed operation count. A login stopped by the IP throttle runs none.
 
 **Tests:**
@@ -193,3 +193,6 @@ Every "tested" statement below names the tests. Run them with `cargo test --work
 - **L17:** `crack_demo.sh` needs `bc` and a jumbo John; the data, passwords and wordlist are synthetic.
 - **L18:** usernames are predictable; no pepper or hardware-protected secret.
 - **L19:** accounts that never log in stay MD5 until the deadline; wrapped hashes still fall to a dictionary at Argon2id cost.
+
+**L20 (HTTP server):**
+- **L20:** a request that hyper cannot parse (for example a garbage request line, or more than 32 headers) never reaches the server's code. hyper answers it itself, with `400 Bad Request` or `431 Request Header Fields Too Large`, no body, and only `connection` and `content-length` headers: WITHOUT the server's `Cache-Control`, `X-Content-Type-Options` and `Referrer-Policy`. The answer reveals nothing and nothing reaches the engine. Pinned by `hyper_answers_unparseable_requests_itself_without_our_headers`, so a change in hyper's behaviour is noticed.

@@ -257,6 +257,24 @@ pub trait Store {
 
     /// Returns the total number of stored events.
     fn audit_count(&self) -> Result<usize, StoreError>;
+
+    /// Counts the stored events per kind: every kind, in `AuditKind::ALL` order, 0 for a kind with no event.
+    /// Read-only. This default reads every event; `MemoryStore` and `SqliteStore` override it with a direct count.
+    fn audit_count_by_kind(&self) -> Result<Vec<(AuditKind, usize)>, StoreError> {
+        let records = self.recent_audit(usize::MAX)?;
+        Ok(tally_kinds(records.iter().map(|r| (r.event.kind(), 1))))
+    }
+}
+
+/// Adds up `(kind, count)` pairs into one entry per kind, in `AuditKind::ALL` order, zeros included.
+pub(crate) fn tally_kinds(pairs: impl IntoIterator<Item = (AuditKind, usize)>) -> Vec<(AuditKind, usize)> {
+    let mut counts: Vec<(AuditKind, usize)> = AuditKind::ALL.into_iter().map(|kind| (kind, 0)).collect();
+    for (kind, n) in pairs {
+        if let Some(slot) = counts.iter_mut().find(|(k, _)| *k == kind) {
+            slot.1 += n;
+        }
+    }
+    counts
 }
 
 /// The records and the audit log, behind one lock so an audited write is atomic.
@@ -386,6 +404,11 @@ impl Store for MemoryStore {
     fn audit_count(&self) -> Result<usize, StoreError> {
         Ok(self.lock()?.audit.len())
     }
+
+    fn audit_count_by_kind(&self) -> Result<Vec<(AuditKind, usize)>, StoreError> {
+        let inner = self.lock()?;
+        Ok(tally_kinds(inner.audit.iter().map(|r| (r.event.kind(), 1))))
+    }
 }
 
 /// Lets several test engines share one store by reference (for example, a second engine that lands a reset or a
@@ -442,6 +465,9 @@ impl<S: Store + ?Sized> Store for &S {
     }
     fn audit_count(&self) -> Result<usize, StoreError> {
         (**self).audit_count()
+    }
+    fn audit_count_by_kind(&self) -> Result<Vec<(AuditKind, usize)>, StoreError> {
+        (**self).audit_count_by_kind()
     }
 }
 

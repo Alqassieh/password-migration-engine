@@ -1,7 +1,7 @@
 use crate::admission::AdmissionGate;
 use crate::kdf::{backoff, ct_eq, md5_hex, preview, KdfError, Verified};
 use crate::policy::{DormantStrategy, LoginOutcome, Policy, Scope, State};
-use crate::store::{AuditEvent, AuditKind, MemoryStore, Store, StoreError, UserRecord};
+use crate::store::{AuditEvent, AuditKind, AuditRecord, MemoryStore, Store, StoreError, UserRecord};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -17,6 +17,9 @@ const ERR_PADDED_OPS: u32 = 2;
 /// The secret behind the dummy hash. Its value does not matter: the dummy hash is only ever verified to spend
 /// the same Argon2 work as a real check, and the result is thrown away.
 const DUMMY_SECRET: &str = "uniform-cost-placeholder";
+
+/// The most audit events `Engine::recent_audit` returns.
+pub const STATUS_AUDIT_MAX: usize = 100;
 
 struct IpRecord {
     failures: u32,
@@ -224,6 +227,34 @@ impl<S: Store> Engine<S> {
             migrated: self.store.count_in_state(State::Migrated)?,
             expired: self.store.count_in_state(State::Expired)?,
         })
+    }
+
+    // ---------- Read-only status (for the HTTP status page) ----------
+    // None of these writes, takes the IP lock, touches the admission gate or runs Argon2.
+
+    /// The newest audit events, oldest first: at most `limit`, and never more than `STATUS_AUDIT_MAX`.
+    pub fn recent_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        self.store.recent_audit(limit.min(STATUS_AUDIT_MAX))
+    }
+
+    /// The total number of stored audit events.
+    pub fn audit_count(&self) -> Result<usize, StoreError> {
+        self.store.audit_count()
+    }
+
+    /// The stored audit events per kind: all 13 kinds in `AuditKind::ALL` order, zeros included.
+    pub fn audit_count_by_kind(&self) -> Result<Vec<(AuditKind, usize)>, StoreError> {
+        self.store.audit_count_by_kind()
+    }
+
+    /// How many logins hold an admission permit right now.
+    pub fn admission_in_flight(&self) -> usize {
+        self.gate.in_flight()
+    }
+
+    /// The most logins that can hold an admission permit at once.
+    pub fn admission_capacity(&self) -> usize {
+        self.gate.capacity()
     }
 
     /// Returns when the IP may try again, if it is blocked now. Forgets failures once the window has passed.
@@ -2135,5 +2166,87 @@ mod tests {
         e.store.fail_audit.set(true);
         assert_eq!(e.login("alice", PW, PROBE_IP, DEADLINE + 1), Err(StoreError::Unavailable));
         assert_eq!(e.ip_failures(PROBE_IP), 0);
+    }
+
+    // ---------- Read-only status methods (Phase 2) ----------
+
+    /// Everything a status read could change: audit rows, account counts, Argon2 work, shed logins, IP failures.
+    fn status_snapshot<S: Store>(e: &Engine<S>, ip: &str) -> (usize, (usize, usize, usize, usize), u64, u64, u32) {
+        let c = e.counts().unwrap();
+        (e.audit_count().unwrap(), (c.md5, c.wrapped, c.migrated, c.expired), e.argon2_ops(), e.shed_count(), e.ip_failures(ip))
+    }
+
+    #[test]
+    fn status_reads_change_nothing() {
+        let e = engine_with(DormantStrategy::Wrap, &["a", "b", "c"]);
+        e.login("a", PW, IP, 10).unwrap();
+        e.login("b", "wrong", IP, 11).unwrap();
+        e.login("nobody", "wrong", IP, 12).unwrap();
+        let before = status_snapshot(&e, IP);
+        for _ in 0..20 {
+            assert_eq!(e.recent_audit(50).unwrap().len(), 6);
+            e.audit_count().unwrap();
+            e.audit_count_by_kind().unwrap();
+            e.admission_in_flight();
+            e.admission_capacity();
+        }
+        assert_eq!(status_snapshot(&e, IP), before);
+        assert_eq!(e.gate().in_flight(), 0);
+    }
+
+    #[test]
+    fn recent_audit_is_capped_at_100_and_keeps_the_newest() {
+        let names: Vec<String> = (0..150).map(|i| format!("user{i:03}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let e = engine_with(DormantStrategy::Wrap, &refs);
+        let all = e.recent_audit(1000).unwrap();
+        assert_eq!(all.len(), STATUS_AUDIT_MAX);
+        assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), (51..=150).collect::<Vec<u64>>());
+        assert_eq!(e.recent_audit(5).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![146, 147, 148, 149, 150]);
+        assert!(e.recent_audit(0).unwrap().is_empty());
+        assert_eq!(e.audit_count().unwrap(), 150);
+    }
+
+    #[test]
+    fn audit_count_by_kind_lists_all_13_kinds_in_order_and_adds_up() {
+        let e = engine_with(DormantStrategy::Wrap, &["a", "b"]);
+        e.login("a", PW, IP, 10).unwrap();
+        e.login("b", "wrong", IP, 11).unwrap();
+        e.login("b", "wrong", IP, 11).unwrap();
+        e.login("ghost", "wrong", IP, 12).unwrap();
+        let by_kind = e.audit_count_by_kind().unwrap();
+        assert_eq!(by_kind.iter().map(|(k, _)| *k).collect::<Vec<_>>(), AuditKind::ALL.to_vec());
+        assert_eq!(by_kind.iter().map(|(_, n)| n).sum::<usize>(), e.audit_count().unwrap());
+        let count = |kind: AuditKind| by_kind.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n);
+        assert_eq!(count(AuditKind::AccountImported), Some(2));
+        assert_eq!(count(AuditKind::LoginMigrated), Some(1));
+        assert_eq!(count(AuditKind::LoginBadPassword), Some(1));
+        assert_eq!(count(AuditKind::LoginBlockedAccountThrottle), Some(1));
+        assert_eq!(count(AuditKind::LoginUnknownUser), Some(1));
+        assert_eq!(count(AuditKind::PasswordReset), Some(0));
+    }
+
+    #[test]
+    fn status_reads_fail_with_a_failing_store() {
+        let e = failing_engine(DormantStrategy::Wrap, &["alice"]);
+        assert_eq!(e.audit_count_by_kind().unwrap()[10], (AuditKind::AccountImported, 1));
+        e.store.fail_reads.set(true);
+        assert_eq!(e.recent_audit(10).err(), Some(StoreError::Unavailable));
+        assert_eq!(e.audit_count().err(), Some(StoreError::Unavailable));
+        assert_eq!(e.audit_count_by_kind().err(), Some(StoreError::Unavailable));
+        assert_eq!((e.admission_in_flight(), e.admission_capacity()), (0, crate::policy::DEFAULT_MAX_CONCURRENT_LOGINS));
+    }
+
+    #[test]
+    fn admission_getters_and_policy_getters_report_the_configuration() {
+        let policy = Policy::new(SIM_FAST, DormantStrategy::Expire, 777).with_max_concurrent_logins(3);
+        assert_eq!((policy.kdf(), policy.strategy(), policy.migration_deadline(), policy.max_concurrent_logins()), (SIM_FAST, DormantStrategy::Expire, 777, 3));
+        let e = Engine::new(policy);
+        assert_eq!((e.admission_in_flight(), e.admission_capacity()), (0, 3));
+        let permit = e.gate().try_acquire();
+        assert!(permit.is_some());
+        assert_eq!(e.admission_in_flight(), 1);
+        drop(permit);
+        assert_eq!(e.admission_in_flight(), 0);
     }
 }

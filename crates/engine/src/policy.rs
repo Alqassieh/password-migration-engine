@@ -140,6 +140,26 @@ impl Policy {
         }
     }
 
+    /// The Argon2id parameters new hashes are made with.
+    pub fn kdf(&self) -> KdfParams {
+        self.kdf
+    }
+
+    /// What happens to MD5 accounts at the deadline.
+    pub fn strategy(&self) -> DormantStrategy {
+        self.strategy
+    }
+
+    /// The migration deadline (Unix seconds).
+    pub fn migration_deadline(&self) -> u64 {
+        self.migration_deadline
+    }
+
+    /// How many logins may be past the IP check at once.
+    pub fn max_concurrent_logins(&self) -> usize {
+        self.max_concurrent_logins
+    }
+
     /// Sets how many logins may be past the IP check at once; further logins are shed with
     /// `LoginOutcome::Overloaded`. 0 sheds every login. The default is `DEFAULT_MAX_CONCURRENT_LOGINS` (16).
     pub fn with_max_concurrent_logins(mut self, max: usize) -> Self {

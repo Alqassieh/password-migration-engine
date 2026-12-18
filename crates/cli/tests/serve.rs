@@ -113,6 +113,15 @@ fn post_login(port: u16, username: &str, password: &str) -> String {
     reply
 }
 
+fn get_status(port: u16, authorization: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    write!(s, "GET /admin/status HTTP/1.1\r\nHost: t\r\nAuthorization: {}\r\n\r\n", authorization).unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    reply
+}
+
 // ---------- S10 ----------
 
 #[test]
@@ -189,6 +198,15 @@ fn serve_binary_stops_with_exit_0_on_sigint_and_prints_the_banner_without_the_to
     let reply = post_login(served.port(), &user.username, &user.password);
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
 
+    // The status route works through the binary with the token from the environment, and never echoes it.
+    let ok = get_status(served.port(), &format!("Bearer {TOKEN}"));
+    assert!(ok.starts_with("HTTP/1.1 200 ") && ok.contains(r#""migrated":1"#), "{ok}");
+    let refused = get_status(served.port(), "Bearer MARKER-wrong");
+    assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
+    for reply in [&ok, &refused] {
+        assert!(!reply.contains(TOKEN) && !reply.contains("MARKER") && !reply.contains(&user.password), "{reply}");
+    }
+
     let (code, rest, err) = served.interrupt();
     assert_eq!(code, Some(0), "stderr: {err}");
     assert!(rest.contains("stopped."), "{rest}");
@@ -214,9 +232,22 @@ fn serve_binary_warns_on_0_0_0_0() {
     assert_eq!(code, Some(0));
     assert!(err.contains("warning: listening on 0.0.0.0 without TLS") && err.contains("reverse proxy"), "{err}");
 
-    // A loopback bind prints no warning.
+    // A loopback bind prints no warning; with no token, admin is disabled.
     let served = serve(&["--db", path.to_str().unwrap(), "--port", "0"], None);
+    assert!(served.banner.iter().any(|l| l == "  admin:       disabled (PME_ADMIN_TOKEN is not set)"), "{:?}", served.banner);
     let (code, _, err) = served.interrupt();
     assert_eq!(code, Some(0));
     assert!(!err.contains("warning"), "{err}");
+
+    // --admin-allow-remote with a usable token: enabled for every peer, with its own warning, never the token.
+    const TOKEN: &str = "REMOTE-MARKER-0123456789-abcdefghijkl";
+    let served = serve(&["--db", path.to_str().unwrap(), "--port", "0", "--admin-allow-remote"], Some(TOKEN));
+    assert!(served.banner.iter().any(|l| l == "  admin:       enabled for ALL peers (--admin-allow-remote)"), "{:?}", served.banner);
+    let banner = served.banner.join("\n");
+    let (code, rest, err) = served.interrupt();
+    assert_eq!(code, Some(0));
+    assert!(err.contains("warning: --admin-allow-remote serves /admin/ to every peer"), "{err}");
+    for text in [&banner, &rest, &err] {
+        assert!(!text.contains(TOKEN) && !text.contains("MARKER"), "the token leaked: {text}");
+    }
 }

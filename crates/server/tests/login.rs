@@ -1,108 +1,19 @@
 //! POST /login over a real socket: a std `TcpStream` client against `run_until` on 127.0.0.1:0.
 
+mod common;
+
+use common::*;
 use engine::auth::Engine;
 use engine::kdf::{md5_hex, SIM_FAST};
 use engine::policy::{DormantStrategy, LoginOutcome, Policy, State};
 use engine::sqlite_store::SqliteStore;
-use engine::store::{AuditEvent, AuditRecord, MemoryStore, Store, StoreError, UserRecord};
-use server::{run_until, ServeConfig};
-use std::io::{self, Read, Write};
+use engine::store::MemoryStore;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const PW: &str = "correct horse";
-
-// ---------- harness ----------
-
-/// A server on its own runtime thread; stopped (and joined) by `stop` or on drop.
-struct TestServer {
-    addr: SocketAddr,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<JoinHandle<io::Result<()>>>,
-}
-
-fn start<S: Store + Send + Sync + 'static>(engine: Arc<Engine<S>>, workers: usize) -> TestServer {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let thread = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build()?;
-        rt.block_on(async move {
-            let listener = tokio::net::TcpListener::from_std(listener)?;
-            run_until(listener, engine, ServeConfig::default(), async {
-                let _ = rx.await;
-            })
-            .await
-        })
-    });
-    TestServer { addr, stop: Some(tx), thread: Some(thread) }
-}
-
-impl TestServer {
-    fn stop(mut self) -> io::Result<()> {
-        self.stop_inner()
-    }
-
-    fn stop_inner(&mut self) -> io::Result<()> {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        match self.thread.take() {
-            Some(t) => t.join().unwrap(),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        let _ = self.stop_inner();
-    }
-}
-
-/// One raw HTTP exchange; the server closes the connection after every response.
-struct Reply {
-    raw: Vec<u8>,
-    status: u16,
-    head: String,
-    body: String,
-}
-
-impl Reply {
-    fn header(&self, name: &str) -> Option<String> {
-        self.head.lines().skip(1).find_map(|l| {
-            let (n, v) = l.split_once(':')?;
-            n.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
-        })
-    }
-}
-
-fn send(addr: SocketAddr, request: &[u8]) -> Reply {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    // A refusal can be sent (and the socket closed) before the whole request was written: keep reading anyway.
-    let _ = s.write_all(request);
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match s.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            // A reset after the response (the server closed with request bytes unread) ends the reply.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset && !raw.is_empty() => break,
-            Err(e) => panic!("read failed after {} bytes: {e}", raw.len()),
-        }
-    }
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status = head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    Reply { raw, status, head: head.to_string(), body: body.to_string() }
-}
 
 fn post(addr: SocketAddr, content_type: Option<&str>, extra_headers: &str, body: &[u8]) -> Reply {
     let ct = content_type.map(|c| format!("Content-Type: {c}\r\n")).unwrap_or_default();
@@ -118,36 +29,6 @@ fn login(addr: SocketAddr, username: &str, password: &str) -> Reply {
 fn login_with(addr: SocketAddr, username: &str, password: &str, extra_headers: &str) -> Reply {
     let body = format!(r#"{{"username":"{username}","password":"{password}"}}"#);
     post(addr, Some("application/json"), extra_headers, body.as_bytes())
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
-}
-
-/// A database path under the system temp folder; the file and its -wal/-shm are removed on drop.
-struct TempDb(PathBuf);
-
-impl TempDb {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        TempDb(std::env::temp_dir().join(format!("pme-server-{}-{}-{}.db", tag, std::process::id(), n)))
-    }
-
-    /// Every audit row, read through a second connection.
-    fn audit(&self) -> Vec<AuditRecord> {
-        SqliteStore::open(&self.0).unwrap().recent_audit(usize::MAX).unwrap()
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = self.0.clone().into_os_string();
-            p.push(suffix);
-            let _ = std::fs::remove_file(p);
-        }
-    }
 }
 
 fn sqlite_engine(db: &TempDb, policy: Policy, names: &[&str]) -> Engine<SqliteStore> {
@@ -184,100 +65,6 @@ fn denied_fixture(db: &TempDb) -> Engine<SqliteStore> {
     assert!(t > now + 10, "locked until {t}, now {now}");
     assert_eq!(e.state_of("gone").unwrap(), Some(State::Expired));
     e
-}
-
-/// Fails every store call.
-struct FailingStore;
-
-impl Store for FailingStore {
-    fn get_user(&self, _: &str) -> Result<Option<UserRecord>, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn put_user(&self, _: &str, _: UserRecord) -> Result<(), StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn put_users(&self, _: Vec<(String, UserRecord)>) -> Result<(), StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn user_count(&self) -> Result<usize, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn count_in_state(&self, _: State) -> Result<usize, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn names_in_state(&self, _: State) -> Result<Vec<String>, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn put_user_audited(&self, _: &str, _: UserRecord, _: AuditEvent) -> Result<(), StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn append_audit(&self, _: AuditEvent) -> Result<(), StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn put_user_audited_if_unchanged(&self, _: &str, _: &UserRecord, _: UserRecord, _: AuditEvent) -> Result<bool, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn insert_user_audited_if_absent(&self, _: &str, _: UserRecord, _: AuditEvent, _: AuditEvent) -> Result<bool, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn put_users_audited(&self, _: Vec<(String, UserRecord)>, _: Vec<AuditEvent>) -> Result<(), StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn recent_audit(&self, _: usize) -> Result<Vec<AuditRecord>, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-    fn audit_count(&self) -> Result<usize, StoreError> {
-        Err(StoreError::Unavailable)
-    }
-}
-
-/// A memory store whose `get_user` blocks for `delay` (a stand-in for slow Argon2 or disk work in a login).
-struct SlowStore {
-    inner: MemoryStore,
-    delay: Duration,
-}
-
-impl Store for SlowStore {
-    fn get_user(&self, name: &str) -> Result<Option<UserRecord>, StoreError> {
-        std::thread::sleep(self.delay);
-        self.inner.get_user(name)
-    }
-    fn put_user(&self, n: &str, u: UserRecord) -> Result<(), StoreError> {
-        self.inner.put_user(n, u)
-    }
-    fn put_users(&self, b: Vec<(String, UserRecord)>) -> Result<(), StoreError> {
-        self.inner.put_users(b)
-    }
-    fn user_count(&self) -> Result<usize, StoreError> {
-        self.inner.user_count()
-    }
-    fn count_in_state(&self, s: State) -> Result<usize, StoreError> {
-        self.inner.count_in_state(s)
-    }
-    fn names_in_state(&self, s: State) -> Result<Vec<String>, StoreError> {
-        self.inner.names_in_state(s)
-    }
-    fn put_user_audited(&self, n: &str, u: UserRecord, e: AuditEvent) -> Result<(), StoreError> {
-        self.inner.put_user_audited(n, u, e)
-    }
-    fn append_audit(&self, e: AuditEvent) -> Result<(), StoreError> {
-        self.inner.append_audit(e)
-    }
-    fn put_user_audited_if_unchanged(&self, n: &str, x: &UserRecord, u: UserRecord, e: AuditEvent) -> Result<bool, StoreError> {
-        self.inner.put_user_audited_if_unchanged(n, x, u, e)
-    }
-    fn insert_user_audited_if_absent(&self, n: &str, u: UserRecord, i: AuditEvent, r: AuditEvent) -> Result<bool, StoreError> {
-        self.inner.insert_user_audited_if_absent(n, u, i, r)
-    }
-    fn put_users_audited(&self, b: Vec<(String, UserRecord)>, e: Vec<AuditEvent>) -> Result<(), StoreError> {
-        self.inner.put_users_audited(b, e)
-    }
-    fn recent_audit(&self, l: usize) -> Result<Vec<AuditRecord>, StoreError> {
-        self.inner.recent_audit(l)
-    }
-    fn audit_count(&self) -> Result<usize, StoreError> {
-        self.inner.audit_count()
-    }
 }
 
 fn slow_engine(delay: Duration) -> Arc<Engine<SlowStore>> {
@@ -576,4 +363,31 @@ fn server_writes_nothing_without_a_login() {
     assert_eq!((db.audit().len(), engine.counts().unwrap().md5), before);
     drop(server);
     assert_eq!((db.audit().len(), engine.counts().unwrap().md5), before);
+}
+
+// ---------- Known limitation: hyper answers unparseable requests itself ----------
+
+/// Pins hyper's own answers so a change is noticed: a request hyper cannot parse never reaches our code, and
+/// hyper answers it with no body, only `connection` and `content-length`, and WITHOUT our three security headers
+/// (documented as a limitation). Nothing reaches the engine.
+#[test]
+fn hyper_answers_unparseable_requests_itself_without_our_headers() {
+    let db = TempDb::new("hyper-own");
+    let server = start(Arc::new(sqlite_engine(&db, wrap_policy(), &[])), 2);
+    let mut too_many_headers = b"GET / HTTP/1.1\r\nHost: t\r\n".to_vec();
+    for i in 0..40 {
+        too_many_headers.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    too_many_headers.extend_from_slice(b"\r\n");
+    for (request, status_line) in [
+        (b"GARBAGE\r\n\r\n".to_vec(), "HTTP/1.1 400 Bad Request"),
+        (too_many_headers, "HTTP/1.1 431 Request Header Fields Too Large"),
+    ] {
+        let r = send(server.addr, &request);
+        assert_eq!(String::from_utf8_lossy(&r.raw), format!("{status_line}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"));
+        for ours in ["cache-control", "x-content-type-options", "referrer-policy"] {
+            assert_eq!(r.header(ours), None, "{ours}");
+        }
+    }
+    assert_eq!(db.audit().len(), 0);
 }

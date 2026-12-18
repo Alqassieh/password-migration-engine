@@ -3,7 +3,10 @@
 
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::{HeaderMap, HeaderName, HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
+use hyper::header::{
+    HeaderMap, HeaderName, HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, RETRY_AFTER, WWW_AUTHENTICATE,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use hyper::{Response, StatusCode};
 
 pub(crate) type Body = Full<Bytes>;
@@ -23,7 +26,16 @@ fn add_security_headers(headers: &mut HeaderMap) {
 
 /// A JSON response with a fixed body.
 pub(crate) fn json(status: StatusCode, body: &'static [u8]) -> Response<Body> {
-    let mut response = Response::new(Full::new(Bytes::from_static(body)));
+    with_body(status, Bytes::from_static(body))
+}
+
+/// A JSON response with a body built for this request (only /admin/status, for an authorized caller).
+pub(crate) fn json_owned(status: StatusCode, body: Vec<u8>) -> Response<Body> {
+    with_body(status, Bytes::from(body))
+}
+
+fn with_body(status: StatusCode, body: Bytes) -> Response<Body> {
+    let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -51,4 +63,22 @@ pub(crate) fn payload_too_large() -> Response<Body> {
 
 pub(crate) fn unsupported_media_type() -> Response<Body> {
     json(StatusCode::UNSUPPORTED_MEDIA_TYPE, br#"{"error":"unsupported_media_type"}"#)
+}
+
+/// The one answer for a missing or wrong admin token.
+pub(crate) fn unauthorized() -> Response<Body> {
+    let mut response = json(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
+    response.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+/// The admin backoff answer.
+pub(crate) fn too_many_requests(retry_after: u64) -> Response<Body> {
+    let mut response = json(StatusCode::TOO_MANY_REQUESTS, br#"{"error":"too_many_attempts"}"#);
+    response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(retry_after.max(1)));
+    response
+}
+
+pub(crate) fn unavailable() -> Response<Body> {
+    json(StatusCode::SERVICE_UNAVAILABLE, br#"{"error":"unavailable"}"#)
 }

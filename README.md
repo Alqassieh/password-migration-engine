@@ -106,7 +106,7 @@ These numbers show relative cost on one machine with synthetic passwords. They a
 
 ## Threat model summary
 
-- **Online guessers** get the same answers, and the same IP throttling, for real and unknown accounts. Account backoff and the IP throttle limit guessing within one process.
+- **Online guessers** get the same answers, and the same IP throttling, for real and unknown accounts. Account backoff and the IP throttle limit guessing within one process: the first 6 failures from one IP within an hour are answered, and the 6th starts a backoff, so the 7th is refused.
 - **A thief with a copy of the database** must attack each Argon2id hash separately at memory-hard cost. MD5 accounts that have not migrated yet are still exposed.
 - **Anyone who can write to the database file** can take over an account by planting a hash, or drop the audit triggers. Malformed hashes are refused before Argon2 runs.
 - **Concurrent logins** cannot double-migrate or lose a failure count, and Argon2 work is capped by the admission gate.
@@ -143,6 +143,8 @@ These are known and not fixed. Numbered as in the threat model (L16 was withdraw
   - L17: `crack_demo.sh` needs `bc` and a jumbo John. The data, passwords and wordlist are synthetic.
   - L18: usernames are predictable, and there is no pepper or hardware-protected secret. A stolen file slows the attack on weak passwords but does not stop it.
   - L19: accounts that never log in stay MD5 until the deadline wraps or expires them. A wrapped hash still falls to a dictionary, at Argon2id cost.
+- **HTTP server:**
+  - L20: a request hyper cannot parse (a garbage request line, more than 32 headers) is answered by hyper itself (400 or 431, no body) without the server's three security headers. Nothing reaches the engine.
 
 ## Roadmap
 

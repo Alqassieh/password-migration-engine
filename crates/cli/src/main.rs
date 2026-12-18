@@ -629,7 +629,12 @@ fn cmd_serve(args: &[String]) {
         (Some(t), Some(d)) => format!("{} (Unix time, {} days after start)", t, d),
         _ => "none".to_string(),
     };
-    let config = server::ServeConfig { max_connections: opts.max_connections, ..server::ServeConfig::default() };
+    let config = server::ServeConfig {
+        max_connections: opts.max_connections,
+        admin_token: admin.token(),
+        admin_allow_remote: opts.admin_allow_remote,
+        ..server::ServeConfig::default()
+    };
     let banner = |local: SocketAddr| {
         println!("Password Storage Migration Engine: HTTP server");
         println!("  listening:   http://{}", local);

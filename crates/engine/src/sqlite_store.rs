@@ -4,7 +4,7 @@
 //! Errors are mapped to `StoreError` without keeping any SQL text, username, hash or message.
 
 use crate::policy::State;
-use crate::store::{AuditEvent, AuditKind, AuditRecord, Store, StoreError, UserRecord};
+use crate::store::{tally_kinds, AuditEvent, AuditKind, AuditRecord, Store, StoreError, UserRecord};
 use rusqlite::{ffi, params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -104,6 +104,9 @@ const CARRY_AUDIT_SEQ_INSERT: &str = "INSERT INTO sqlite_sequence (name, seq) VA
 
 /// The state of an existing account, read inside the import transaction for its refusal event.
 const SELECT_STATE: &str = "SELECT state FROM users WHERE name = ?1";
+
+/// Events per kind, for the status page. Constant SQL: no parameters, nothing built from input.
+const SELECT_AUDIT_COUNT_BY_KIND: &str = "SELECT kind, COUNT(*) FROM audit GROUP BY kind";
 
 const INSERT_AUDIT: &str = "INSERT INTO audit (ts, username, ip, kind, state_at_time) VALUES (?1, ?2, ?3, ?4, ?5)";
 
@@ -332,6 +335,23 @@ impl Store for SqliteStore {
         let conn = self.conn()?;
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0)).map_err(to_store_error)?;
         usize::try_from(n).map_err(|_| StoreError::Corrupt)
+    }
+
+    /// One constant query with no parameters. A kind text this code does not know is `Corrupt`.
+    fn audit_count_by_kind(&self) -> Result<Vec<(AuditKind, usize)>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(SELECT_AUDIT_COUNT_BY_KIND).map_err(to_store_error)?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).map_err(to_store_error)?;
+        let raw = rows.collect::<Result<Vec<(String, i64)>, _>>().map_err(to_store_error)?;
+        let pairs = raw
+            .into_iter()
+            .map(|(kind, n)| {
+                let kind = AuditKind::from_text(&kind).ok_or(StoreError::Corrupt)?;
+                let n = usize::try_from(n).map_err(|_| StoreError::Corrupt)?;
+                Ok((kind, n))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(tally_kinds(pairs))
     }
 }
 
@@ -992,6 +1012,65 @@ mod tests {
         let (users, rows) = (raw_users(&old), raw_audit_rows(&old));
         assert_eq!(s2.schema_version().unwrap(), 3);
         assert_eq!((raw_users(&old), raw_audit_rows(&old)), (users, rows));
+    }
+
+    /// The status reads give the same answers on both stores after the same logins, and leave the file unchanged.
+    #[test]
+    fn memory_and_sqlite_agree_on_the_status_reads() {
+        let db = TempDb::new("status-agree");
+        let policy = || Policy::new(SIM_FAST, DormantStrategy::Wrap, 1_000);
+        let mut mem = Engine::new(policy());
+        let mut sql = Engine::with_store(policy(), db.open());
+        for e in [&mut mem as &mut dyn StatusScript, &mut sql] {
+            e.run();
+        }
+        assert_eq!(sql.audit_count().unwrap(), mem.audit_count().unwrap());
+        assert_eq!(sql.audit_count_by_kind().unwrap(), mem.audit_count_by_kind().unwrap());
+        assert_eq!(sql.recent_audit(1000).unwrap(), mem.recent_audit(1000).unwrap());
+        assert_eq!(sql.recent_audit(3).unwrap(), mem.recent_audit(3).unwrap());
+        let total: usize = sql.audit_count_by_kind().unwrap().iter().map(|(_, n)| n).sum();
+        assert_eq!(total, sql.audit_count().unwrap());
+        let (users, rows) = (raw_users(&db), raw_audit_rows(&db));
+        let ops = sql.argon2_ops();
+        for _ in 0..10 {
+            sql.recent_audit(100).unwrap();
+            sql.audit_count_by_kind().unwrap();
+            sql.audit_count().unwrap();
+        }
+        assert_eq!((raw_users(&db), raw_audit_rows(&db), sql.argon2_ops(), sql.shed_count()), (users, rows, ops, 0));
+    }
+
+    /// The same logins and batch jobs on any engine.
+    trait StatusScript {
+        fn run(&mut self);
+    }
+
+    impl<S: Store> StatusScript for Engine<S> {
+        fn run(&mut self) {
+            for name in ["a", "b", "c", "d"] {
+                self.import_md5_hash(name, &md5_hex(PW), 0).unwrap();
+            }
+            self.import_md5_hash("a", &md5_hex(PW), 0).unwrap();
+            self.login("a", PW, "10.0.0.1", 10).unwrap();
+            self.login("b", "wrong", "10.0.0.1", 11).unwrap();
+            self.login("ghost", "wrong", "10.0.0.2", 12).unwrap();
+            self.wrap_dormant_users(2_000, 100).unwrap();
+            self.reset_password("d", "new-pw", 2_001).unwrap();
+        }
+    }
+
+    /// A kind text the code does not know (only possible by bypassing the CHECK) is reported as `Corrupt`.
+    #[test]
+    fn unknown_audit_kind_in_the_file_is_corrupt() {
+        let db = TempDb::new("bad-kind");
+        let s = db.open();
+        s.append_audit(AuditEvent::new(1, "a", None, AuditKind::PasswordReset, None)).unwrap();
+        assert_eq!(s.audit_count_by_kind().unwrap()[7], (AuditKind::PasswordReset, 1));
+        let raw = Connection::open(&db.path).unwrap();
+        raw.pragma_update(None, "ignore_check_constraints", true).unwrap();
+        raw.execute("INSERT INTO audit (ts, username, ip, kind, state_at_time) VALUES (2, 'a', NULL, 'bogus', NULL)", []).unwrap();
+        drop(raw);
+        assert_eq!(s.audit_count_by_kind().err(), Some(StoreError::Corrupt));
     }
 
     #[test]

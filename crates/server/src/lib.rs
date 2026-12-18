@@ -12,7 +12,10 @@ mod admin;
 mod http;
 mod login;
 
-pub use admin::{AdminSetting, AdminToken, ADMIN_TOKEN_ENV, ADMIN_TOKEN_MAX_BYTES, ADMIN_TOKEN_MIN_CHARS};
+pub use admin::{
+    admin_peer_allowed, AdminSetting, AdminToken, ADMIN_FAILURE_WINDOW, ADMIN_FREE_FAILURES, ADMIN_MAX_BACKOFF,
+    ADMIN_THROTTLE_MAX_PEERS, ADMIN_TOKEN_ENV, ADMIN_TOKEN_MAX_BYTES, ADMIN_TOKEN_MIN_CHARS, STATUS_RECENT_EVENTS,
+};
 pub use login::{BODY_LIMIT_BYTES, PASSWORD_MAX_BYTES, USERNAME_MAX_BYTES};
 
 use engine::auth::Engine;
@@ -63,6 +66,10 @@ pub struct ServeConfig {
     pub request_timeout: Duration,
     /// After the stop signal, how long open connections get to finish.
     pub shutdown_grace: Duration,
+    /// The admin token; `None` disables every admin route (404).
+    pub admin_token: Option<Arc<AdminToken>>,
+    /// Serve admin routes to non-loopback peers too (`--admin-allow-remote`).
+    pub admin_allow_remote: bool,
 }
 
 impl Default for ServeConfig {
@@ -72,6 +79,8 @@ impl Default for ServeConfig {
             header_read_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(5),
+            admin_token: None,
+            admin_allow_remote: false,
         }
     }
 }
@@ -80,6 +89,13 @@ impl ServeConfig {
     fn connection_cap(&self) -> usize {
         self.max_connections.clamp(1, MAX_CONNECTIONS_LIMIT)
     }
+}
+
+/// What every request handler shares.
+pub(crate) struct App<S: Store> {
+    pub(crate) engine: Arc<Engine<S>>,
+    pub(crate) config: ServeConfig,
+    pub(crate) admin_throttle: admin::AdminThrottle,
 }
 
 /// The warning to print when the server listens on `ip`, or `None` for a loopback address.
@@ -150,6 +166,8 @@ where
     F: Future<Output = ()>,
 {
     let cap = config.connection_cap();
+    let grace = config.shutdown_grace;
+    let app = Arc::new(App { engine, config, admin_throttle: admin::AdminThrottle::new(ADMIN_THROTTLE_MAX_PEERS) });
     let slots = Arc::new(Semaphore::new(cap));
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut shutdown = pin!(shutdown);
@@ -173,13 +191,13 @@ where
                 }
             },
         };
-        tokio::spawn(connection(tcp, peer, Arc::clone(&engine), config.clone(), slot, stop_rx.clone()));
+        tokio::spawn(connection(tcp, peer, Arc::clone(&app), slot, stop_rx.clone()));
     }
     drop(listener);
     let _ = stop_tx.send(true);
     // Every open connection holds a slot, so taking them all means every connection has ended.
     let all = u32::try_from(cap).unwrap_or(u32::MAX);
-    let _ = tokio::time::timeout(config.shutdown_grace, slots.acquire_many(all)).await;
+    let _ = tokio::time::timeout(grace, slots.acquire_many(all)).await;
     Ok(())
 }
 
@@ -187,27 +205,27 @@ where
 async fn connection<S>(
     tcp: TcpStream,
     peer: SocketAddr,
-    engine: Arc<Engine<S>>,
-    config: ServeConfig,
+    app: Arc<App<S>>,
     _slot: OwnedSemaphorePermit,
     mut stop: watch::Receiver<bool>,
 ) where
     S: Store + Send + Sync + 'static,
 {
+    let (header_read_timeout, request_timeout) = (app.config.header_read_timeout, app.config.request_timeout);
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
-        .header_read_timeout(config.header_read_timeout)
+        .header_read_timeout(header_read_timeout)
         .keep_alive(false)
         .max_buf_size(MAX_BUF_BYTES)
         .max_headers(MAX_HEADERS)
         .auto_date_header(false);
     let service = service_fn(move |req| {
-        let engine = Arc::clone(&engine);
-        async move { Ok::<_, Infallible>(route(req, peer, engine).await) }
+        let app = Arc::clone(&app);
+        async move { Ok::<_, Infallible>(route(req, peer, app).await) }
     });
     let mut conn = pin!(builder.serve_connection(TokioIo::new(tcp), service));
-    let mut deadline = pin!(tokio::time::sleep(config.request_timeout));
+    let mut deadline = pin!(tokio::time::sleep(request_timeout));
     tokio::select! {
         _ = conn.as_mut() => return,
         // Dropping the connection closes the socket.
@@ -222,13 +240,15 @@ async fn connection<S>(
 }
 
 /// Picks the handler. Every response, including errors, comes from `http`'s fixed builders.
-async fn route<S>(req: Request<Incoming>, peer: SocketAddr, engine: Arc<Engine<S>>) -> Response<Body>
+async fn route<S>(req: Request<Incoming>, peer: SocketAddr, app: Arc<App<S>>) -> Response<Body>
 where
     S: Store + Send + Sync + 'static,
 {
     match req.uri().path() {
-        "/login" if req.method() == Method::POST => login::handle(req, peer, engine).await,
+        "/login" if req.method() == Method::POST => login::handle(req, peer, Arc::clone(&app.engine)).await,
         "/login" => http::method_not_allowed("POST"),
+        // Any method: the method is checked only after the admin checks, so the route is not revealed.
+        "/admin/status" => admin::status(req, peer, app).await,
         _ => http::not_found(),
     }
 }
