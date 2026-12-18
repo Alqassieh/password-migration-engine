@@ -56,7 +56,7 @@ Needs a Rust toolchain. There are no other dependencies at run time; the demo tr
 cargo test --workspace --locked                  # the full test suite (283 tests)
 cargo run -- demo                                # three scripted demos: one user, dormant accounts, a 30-day simulation
 cargo run                                        # interactive menu over 2500 synthetic accounts (option 7 quits)
-cargo run --release -- inspect user0003 --day 7  # simulate 7 days (about a minute), show one account, then prompt for a live login
+cargo run --release -- inspect user0003 --day 7  # simulate 7 days (about a minute and a quarter), show one account, then prompt for a live login
 cargo run --release -- tune                      # recommends Argon2id parameters for this machine; reads and changes nothing
 cargo run --release -- export --db john_demo/accounts.db --count 50   # NEW SQLite file, real logins, hash slices
 cargo run -- help                                # every command and option
