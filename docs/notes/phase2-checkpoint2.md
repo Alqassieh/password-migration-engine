@@ -14,14 +14,7 @@
 - **`Store::audit_count_by_kind`, with a default:** the default tallies `recent_audit(usize::MAX)`. The 4 test stores compile unchanged, and `FailingStore` exercises the default.
   - **Overrides:** `MemoryStore` counts under its lock. `SqliteStore` runs the constant query `SELECT kind, COUNT(*) FROM audit GROUP BY kind`; an unknown kind is reported as `Corrupt`. The `&S` forwarder passes it through.
 - **No existing test was edited.** The only changed lines in existing engine code are 2 `use` lines, extended mechanically (`AuditRecord` in `auth.rs`, `tally_kinds` in `sqlite_store.rs`). Everything else is added.
-- **New engine tests (7):**
-  - `status_reads_change_nothing`: audit_count, counts, argon2_ops, shed_count and the IP failures stay the same.
-  - `recent_audit_is_capped_at_100_and_keeps_the_newest`.
-  - `audit_count_by_kind_lists_all_13_kinds_in_order_and_adds_up`.
-  - `status_reads_fail_with_a_failing_store`.
-  - `admission_getters_and_policy_getters_report_the_configuration`.
-  - `memory_and_sqlite_agree_on_the_status_reads`: the same script on both stores; reading leaves the SQLite rows and argon2_ops unchanged.
-  - `unknown_audit_kind_in_the_file_is_corrupt`: the CHECK is bypassed with `ignore_check_constraints`.
+- **New engine tests (7):** `status_reads_change_nothing` (audit_count, counts, argon2_ops, shed_count and IP failures unchanged), `recent_audit_is_capped_at_100_and_keeps_the_newest`, `audit_count_by_kind_lists_all_13_kinds_in_order_and_adds_up`, `status_reads_fail_with_a_failing_store`, `admission_getters_and_policy_getters_report_the_configuration`, `memory_and_sqlite_agree_on_the_status_reads` (reading leaves the SQLite rows and argon2_ops unchanged), and `unknown_audit_kind_in_the_file_is_corrupt` (CHECK bypassed with `ignore_check_constraints`).
 
 ## Server: GET /admin/status
 **The checks, in order:**
@@ -37,22 +30,17 @@
 **Admin throttle:**
 - **Keys:** an IPv4 address, or the /64 prefix of an IPv6 address. A /64 is one key because one IPv6 client usually controls a whole /64.
 - **Rule:** 6 failures are answered 401, and the 6th starts a 2 s backoff. Later failures double it, up to 900 s. Failures are forgotten after 1 h, and a success forgets the peer.
-- **Memory bound: 4096 peers.** When the table is full, entries that are out of their window and not blocked are dropped first. Otherwise the oldest entry goes, preferring an unblocked one, so a blocked peer survives a flood. Each entry is about 64 bytes, under 1 MiB with the hash table's overhead.
-- **Cost:** the bound test feeds 10,000 addresses and takes about 3 s in debug, because of the O(n) scan once the table is full.
+- **Memory bound: 4096 peers.** When full, entries out of their window and not blocked go first, then the oldest, preferring an unblocked one, so a blocked peer survives a flood. About 64 bytes each, under 1 MiB with overhead. The bound test (10,000 addresses) takes about 3 s in debug: the scan is O(n) once full.
 
 **JSON:** `server_time`, `accounts` (total and the 4 states), `migrated_percent` (1 decimal), `audit.total`, `audit.by_kind` (13 kinds in ALL order), `shed_count`, `gate` (`in_flight` and `capacity`), and `recent`: the newest 50 events, newest first, each with `id ts kind username ip state` only. The reads are separate calls, not one snapshot.
 
 ## Tests marked [2], and the extra ones
-- **Who may reach the route:**
-  - `admin_is_404_when_token_unset_or_short`: every method gives the same bytes as an unknown path.
-  - `admin_is_404_for_non_loopback_peer_without_flag`: uses a real non-loopback peer (the machine's own address, 10.0.4.75 here) through a 0.0.0.0 bind. With the flag the answer is 200; with the flag but no token, 404.
-  - `only_loopback_peers_without_the_flag` (unit).
+- **Who may reach the route:** `admin_is_404_when_token_unset_or_short` (every method gives the same bytes as an unknown path); `admin_is_404_for_non_loopback_peer_without_flag` (a real non-loopback peer, the machine's own 10.0.4.75, through a 0.0.0.0 bind; 200 with the flag, 404 with the flag but no token); `only_loopback_peers_without_the_flag` (unit).
 - **Identical 401:** `wrong_and_missing_token_give_identical_401`, with 6 cases: none, wrong same length, a prefix, `Basic`, a double space, and the token in the query string.
 - **Throttle:** `admin_failures_are_throttled_per_peer` checks a 429 with `Retry-After: 2` whose bytes are the same for the right and the wrong token; the login route still works for this peer; another peer is unaffected; and the right token works after the backoff. Unit tests: `throttle_blocks_after_the_sixth_failure_and_doubles_up_to_15_minutes`, `throttle_forgets_failures_after_the_window`, `ipv6_peers_are_counted_per_64_prefix`, `throttle_memory_is_bounded`, `token_compare_is_constant_time_by_construction` (lengths 0 to 599 against a 32-byte and a 256-byte token) and `bearer_token_needs_one_bearer_header`.
 - **JSON:** `status_has_every_field_and_no_hash` runs against a SQLite store with 60 accounts. It checks the exact keys, the counts, `migrated_percent` 1.7, the kind order in the raw text, 50 events newest first, no `$argon2`, no `md5$`, no run of 32 hex digits, and neither the password nor the token.
 - **Method checked last:** `wrong_method_is_405_only_after_404_and_auth_checks`. A tokenless or remote server answers 404, and a request without the token gets 401 before any 405.
-- **Never touches the login path:** `admin_requests_touch_nothing_on_the_login_path`. After 30 GETs, 3 failures and one 405, a counting store saw 0 account reads and 0 writes; counts, audit_count, shed_count and in_flight are unchanged; and 6 wrong logins are still answered 401.
-  - **argon2_ops:** it is crate-private, so the server tests cannot read it. The engine test `status_reads_change_nothing` covers it, and with no account read, the login path never ran.
+- **Never touches the login path:** `admin_requests_touch_nothing_on_the_login_path`. After 30 GETs, 3 failures and one 405, a counting store saw 0 account reads and 0 writes; counts, audit_count, shed_count and in_flight are unchanged; 6 wrong logins are still answered 401. argon2_ops is crate-private, so the engine test `status_reads_change_nothing` covers it; with no account read, the login path never ran.
 - **Binary:** the banner shows all 3 admin cases (unset, too short, and enabled for all peers with its stderr warning), plus enabled loopback-only from Checkpoint 1. Through the binary, `/admin/status` answers 200 with the right token and 401 with a wrong one. The token never appears in a response, stdout or stderr.
 - **Finding 3 (your decision):** `hyper_answers_unparseable_requests_itself_without_our_headers` pins the exact bytes of hyper's 400 and 431 answers. It is documented as **L20** in THREAT_MODEL and README.
 - **Finding 2:** README and THREAT_MODEL now say that the first 6 failures from one IP within an hour are answered, the 6th starts the backoff, and the 7th is refused. The Checkpoint 1 report already says 6.
