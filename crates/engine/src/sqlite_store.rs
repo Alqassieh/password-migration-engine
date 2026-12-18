@@ -156,6 +156,13 @@ impl SqliteStore {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
+    /// The schema version stored in the file (`PRAGMA user_version`). Read-only. After a successful `open` it is
+    /// always the version this code creates, because `open` upgrades older files and refuses unknown ones.
+    pub fn schema_version(&self) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(to_store_error)
+    }
+
     /// Locks the connection. A lock poisoned by a panic elsewhere is reported as `Unavailable`.
     fn conn(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
         self.conn.lock().map_err(|_| StoreError::Unavailable)
@@ -970,6 +977,21 @@ mod tests {
             let mode = std::fs::metadata(db.with_suffix(suffix)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "file{suffix}");
         }
+    }
+
+    /// `schema_version` reads the file's version without writing: a new file and an upgraded v2 file both read 3,
+    /// and reading changes neither the users nor the audit rows.
+    #[test]
+    fn schema_version_reads_3_for_new_and_upgraded_files_and_writes_nothing() {
+        let db = TempDb::new("schema-version");
+        let s = db.open();
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+        let old = TempDb::new("schema-version-v2");
+        make_v2_file(&old);
+        let s2 = old.open();
+        let (users, rows) = (raw_users(&old), raw_audit_rows(&old));
+        assert_eq!(s2.schema_version().unwrap(), 3);
+        assert_eq!((raw_users(&old), raw_audit_rows(&old)), (users, rows));
     }
 
     #[test]

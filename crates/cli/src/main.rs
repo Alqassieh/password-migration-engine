@@ -1,14 +1,16 @@
-use engine::auth::Engine;
+use engine::auth::{Engine, ImportOutcome};
 use engine::kdf::{md5_hex, OWASP, SIM_FAST};
-use engine::policy::{DormantStrategy, LoginOutcome, Policy, State};
+use engine::policy::{DormantStrategy, LoginOutcome, Policy, State, DEFAULT_MAX_CONCURRENT_LOGINS};
 use engine::sqlite_store::SqliteStore;
 use engine::store::{Store, StoreError};
 use engine::sim::{build_engine, data_path, prepare_users, simulate, DataUser, Rng, Tier, CRED_CSV, DAY, DB_CSV};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GROUP_NUMBER: u32 = 14;
 const SIM_USE_OWASP: bool = false; // Set to true to run the 30-day simulation at full OWASP cost
@@ -498,6 +500,227 @@ fn cmd_tune(args: &[String]) {
     println!("Nothing was read or changed.");
 }
 
+// ---------- HTTP server and its demo database ----------
+/// The most accounts `seed` can create: the rows of the CSV.
+const SEED_MAX: usize = 2500;
+
+/// The longest accepted `--deadline-days` (100 years).
+const DEADLINE_DAYS_MAX: u64 = 36_500;
+
+struct ServeArgs {
+    db: String,
+    bind: IpAddr,
+    port: u16,
+    max_connections: usize,
+    strategy: DormantStrategy,
+    deadline_days: Option<u64>,
+    admin_allow_remote: bool,
+}
+
+/// Parses `serve --db PATH [--bind ADDR] [--port N] [--max-connections N] [--strategy wrap|expire]
+/// [--deadline-days N] [--admin-allow-remote]`. The bind address is an IP address, never a host name.
+fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
+    let mut db = None;
+    let mut bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut port = server::DEFAULT_PORT;
+    let mut max_connections = server::DEFAULT_MAX_CONNECTIONS;
+    let mut strategy = DormantStrategy::Wrap;
+    let mut deadline_days = None;
+    let mut admin_allow_remote = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--db" => {
+                let v = it.next().filter(|v| !v.is_empty()).ok_or("--db needs a file path")?;
+                db = Some(v.to_string());
+            }
+            "--bind" => {
+                let v = it.next().ok_or("--bind needs an IP address")?;
+                bind = v.parse().map_err(|_| format!("--bind expects an IP address such as 127.0.0.1, got '{}'", v))?;
+            }
+            "--port" => {
+                let v = it.next().ok_or("--port needs a number")?;
+                port = v.parse().map_err(|_| format!("--port expects a whole number from 0 to 65535, got '{}'", v))?;
+            }
+            "--max-connections" => {
+                let v = it.next().ok_or("--max-connections needs a number")?;
+                max_connections = v.parse().map_err(|_| format!("--max-connections expects a whole number, got '{}'", v))?;
+                if !(1..=server::MAX_CONNECTIONS_LIMIT).contains(&max_connections) {
+                    return Err(format!("--max-connections must be between 1 and {}", server::MAX_CONNECTIONS_LIMIT));
+                }
+            }
+            "--strategy" => {
+                let v = it.next().ok_or("--strategy needs 'wrap' or 'expire'")?;
+                strategy = match v.as_str() {
+                    "wrap" => DormantStrategy::Wrap,
+                    "expire" => DormantStrategy::Expire,
+                    other => return Err(format!("--strategy must be 'wrap' or 'expire', got '{}'", other)),
+                };
+            }
+            "--deadline-days" => {
+                let v = it.next().ok_or("--deadline-days needs a number of days")?;
+                let days: u64 = v.parse().map_err(|_| format!("--deadline-days expects a whole number, got '{}'", v))?;
+                if days > DEADLINE_DAYS_MAX {
+                    return Err(format!("--deadline-days must be at most {}", DEADLINE_DAYS_MAX));
+                }
+                deadline_days = Some(days);
+            }
+            "--admin-allow-remote" => admin_allow_remote = true,
+            other => return Err(format!("unexpected argument '{}'", other)),
+        }
+    }
+    let db = db.ok_or("serve needs --db PATH (create one with `seed`)")?;
+    Ok(ServeArgs { db, bind, port, max_connections, strategy, deadline_days, admin_allow_remote })
+}
+
+/// Seconds since the Unix epoch; a clock before 1970 stops the command.
+fn unix_now_or_exit() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_else(|_| {
+        eprintln!("error: the system clock is before 1970; stopping.");
+        std::process::exit(1)
+    })
+}
+
+/// Runs the HTTP server on an EXISTING database until Ctrl-C. It never creates the file (exit 2 if it is missing).
+fn cmd_serve(args: &[String]) {
+    let opts = match parse_serve_args(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("error: {}\n", msg);
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    let path = Path::new(&opts.db);
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        eprintln!("error: {} does not exist or is not a regular file; create one with `seed` (nothing was created)", opts.db);
+        std::process::exit(2);
+    }
+    // A schema v1 or v2 file is upgraded to v3 here (existing `SqliteStore::open` behaviour); accounts are untouched.
+    let store = SqliteStore::open(path).unwrap_or_else(|e| {
+        eprintln!("error: cannot open {} as a database ({})", opts.db, e);
+        std::process::exit(1)
+    });
+    let schema = or_exit(store.schema_version());
+    let start = unix_now_or_exit();
+    let deadline = opts.deadline_days.map(|d| start.saturating_add(d.saturating_mul(DAY)));
+    let policy = Policy::new(OWASP, opts.strategy, deadline.unwrap_or(u64::MAX));
+    let engine = Engine::with_store(policy, store);
+    let c = or_exit(engine.counts());
+    let admin = server::AdminSetting::from_env();
+
+    let addr = SocketAddr::new(opts.bind, opts.port);
+    let listener = std::net::TcpListener::bind(addr).unwrap_or_else(|e| {
+        eprintln!("error: cannot listen on {} ({})", addr, e);
+        std::process::exit(1)
+    });
+    if let Some(warning) = server::bind_warning(opts.bind) {
+        eprintln!("{}", warning);
+    }
+    if opts.admin_allow_remote {
+        eprintln!("warning: --admin-allow-remote serves /admin/ to every peer. Without TLS the admin token crosses the network in clear text.");
+    }
+
+    let strategy = match opts.strategy {
+        DormantStrategy::Wrap => "wrap",
+        DormantStrategy::Expire => "expire",
+    };
+    let deadline = match (deadline, opts.deadline_days) {
+        (Some(t), Some(d)) => format!("{} (Unix time, {} days after start)", t, d),
+        _ => "none".to_string(),
+    };
+    let config = server::ServeConfig { max_connections: opts.max_connections, ..server::ServeConfig::default() };
+    let banner = |local: SocketAddr| {
+        println!("Password Storage Migration Engine: HTTP server");
+        println!("  listening:   http://{}", local);
+        println!(
+            "  database:    {} (schema v{}, {} accounts: md5 {}, wrapped {}, migrated {}, expired {})",
+            opts.db,
+            schema,
+            c.md5 + c.wrapped + c.migrated + c.expired,
+            c.md5,
+            c.wrapped,
+            c.migrated,
+            c.expired
+        );
+        println!("  policy:      Argon2id m={} KiB t={} p={}, strategy {}, deadline {}", OWASP.m_kib(), OWASP.t(), OWASP.p(), strategy, deadline);
+        println!("  admission:   at most {} logins at once; at most {} connections", DEFAULT_MAX_CONCURRENT_LOGINS, opts.max_connections);
+        println!("  admin:       {}", admin.describe(opts.admin_allow_remote));
+        println!("  Ctrl-C stops the server.");
+    };
+    match server::serve(listener, Arc::new(engine), config, banner) {
+        Ok(()) => println!("  stopped."),
+        Err(e) => {
+            eprintln!("error: the server failed ({})", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+struct SeedArgs {
+    db: String,
+    count: usize,
+}
+
+/// Parses `seed --db PATH [--count N]`.
+fn parse_seed_args(args: &[String]) -> Result<SeedArgs, String> {
+    let mut db = None;
+    let mut count = SEED_MAX;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--db" => {
+                let v = it.next().filter(|v| !v.is_empty()).ok_or("--db needs a file path")?;
+                db = Some(v.to_string());
+            }
+            "--count" => {
+                let v = it.next().ok_or("--count needs a number")?;
+                count = v.parse().map_err(|_| format!("--count expects a whole number, got '{}'", v))?;
+                if !(1..=SEED_MAX).contains(&count) {
+                    return Err(format!("--count must be between 1 and {}", SEED_MAX));
+                }
+            }
+            other => return Err(format!("unexpected argument '{}'", other)),
+        }
+    }
+    let db = db.ok_or("seed needs --db PATH (a new file)")?;
+    Ok(SeedArgs { db, count })
+}
+
+/// Creates a NEW owner-only database holding the first N accounts of the CSV, all in the md5 state. No login is
+/// made, so the only audit events are the N imports.
+fn cmd_seed(args: &[String]) {
+    let opts = match parse_seed_args(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("error: {}\n", msg);
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    let users = prepare_users();
+    let store = create_new_db(Path::new(&opts.db)).unwrap_or_else(|(code, msg)| {
+        eprintln!("error: {}", msg);
+        std::process::exit(code)
+    });
+    let schema = or_exit(store.schema_version());
+    // Imports never hash a password; the policy is not stored in the file.
+    let mut eng = Engine::with_store(Policy::new(SIM_FAST, DormantStrategy::Wrap, u64::MAX), store);
+    for u in users.iter().take(opts.count) {
+        match eng.import_md5_hash(&u.username, &u.md5_hash, 0) {
+            Ok(ImportOutcome::Imported) => {}
+            Ok(ImportOutcome::AlreadyExists) | Err(_) => {
+                eprintln!("error: importing {} failed; {} is incomplete, delete it before trying again.", u.username, opts.db);
+                std::process::exit(1);
+            }
+        }
+    }
+    let c = or_exit(eng.counts());
+    println!("  database: {} (new SQLite file, schema v{}, {} accounts, all md5, no logins)", opts.db, schema, c.md5);
+    println!("  passwords for these synthetic accounts are in {} (simulation only)", CRED_CSV);
+    println!("  next: cargo run --release -- serve --db {}", opts.db);
+}
+
 fn print_usage() {
     println!("Usage:");
     println!("  cargo run                                  launch the interactive menu (default)");
@@ -515,6 +738,17 @@ fn print_usage() {
     println!("  cargo run -- tune [--target-ms N] [--max-mib N] recommend Argon2id parameters for this machine (reads and changes nothing)");
     println!("      --target-ms N            time budget for one hash (default 250)");
     println!("      --max-mib N              memory ceiling in MiB, 19 to 128 (default 128)");
+    println!("  cargo run -- serve --db PATH [options]      run the HTTP login server on an EXISTING database (Ctrl-C stops it)");
+    println!("      --db PATH                the database file (from `seed`); a schema v1 or v2 file is upgraded to v3 when opened");
+    println!("      --bind ADDR              IP address to listen on (default 127.0.0.1; any other address prints a no-TLS warning)");
+    println!("      --port N                 TCP port, 0 to 65535; 0 picks a free port (default 8080)");
+    println!("      --max-connections N      open connections at once, 1 to 1024 (default 64)");
+    println!("      --strategy wrap|expire   expire: an MD5 account logging in after the deadline must reset (default wrap: the server never wraps)");
+    println!("      --deadline-days N        migration deadline, N days after the server starts (default: no deadline)");
+    println!("      --admin-allow-remote     also serve /admin/ to non-loopback peers (still needs PME_ADMIN_TOKEN)");
+    println!("      env PME_ADMIN_TOKEN      admin token, at least 32 characters; unset or shorter disables /admin/ (404)");
+    println!("  cargo run -- seed --db PATH [--count N]     create a NEW database of N synthetic MD5 accounts for `serve` (no logins)");
+    println!("      --count N                how many accounts, 1 to 2500 (default 2500)");
     println!("  cargo run -- help                          show this message");
     println!();
     println!("Example: cargo run -- inspect user057 --day 7");
@@ -801,6 +1035,11 @@ fn main() {
             cmd_export(&args[1..]);
         }
         Some("tune") => cmd_tune(&args[1..]),
+        Some("serve") => cmd_serve(&args[1..]),
+        Some("seed") => {
+            println!("Password Storage Migration Engine: MD5 -> Argon2id");
+            cmd_seed(&args[1..]);
+        }
         Some("help" | "-h" | "--help") => print_usage(),
         Some(other) => {
             eprintln!("Unknown command '{}'.\n", other);
@@ -841,6 +1080,49 @@ mod tests {
             &["--fast"],
         ] {
             assert!(parse_tune_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn default_bind_is_127_0_0_1() {
+        let a = parse_serve_args(&args(&["--db", "x.db"])).unwrap();
+        assert_eq!((a.bind, a.port, a.max_connections), (IpAddr::V4(Ipv4Addr::LOCALHOST), 8080, 64));
+        assert_eq!((a.strategy, a.deadline_days, a.admin_allow_remote), (DormantStrategy::Wrap, None, false));
+    }
+
+    #[test]
+    fn serve_args_are_parsed_and_checked() {
+        let a = parse_serve_args(&args(&[
+            "--db", "a.db", "--bind", "::1", "--port", "0", "--max-connections", "1024", "--strategy", "expire",
+            "--deadline-days", "14", "--admin-allow-remote",
+        ]))
+        .unwrap();
+        assert_eq!((a.db.as_str(), a.bind, a.port, a.max_connections), ("a.db", "::1".parse().unwrap(), 0, 1024));
+        assert_eq!((a.strategy, a.deadline_days, a.admin_allow_remote), (DormantStrategy::Expire, Some(14), true));
+        for bad in [
+            &[][..],
+            &["--db"],
+            &["--db", ""],
+            &["--db", "a", "--bind", "localhost"],
+            &["--db", "a", "--port", "65536"],
+            &["--db", "a", "--max-connections", "0"],
+            &["--db", "a", "--max-connections", "1025"],
+            &["--db", "a", "--strategy", "purge"],
+            &["--db", "a", "--deadline-days", "-1"],
+            &["--db", "a", "--deadline-days", "36501"],
+            &["--db", "a", "--verbose"],
+        ] {
+            assert!(parse_serve_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn seed_args_are_parsed_and_checked() {
+        let a = parse_seed_args(&args(&["--db", "s.db"])).unwrap();
+        assert_eq!((a.db.as_str(), a.count), ("s.db", 2500));
+        assert_eq!(parse_seed_args(&args(&["--db", "s.db", "--count", "1"])).unwrap().count, 1);
+        for bad in [&[][..], &["--count", "5"], &["--db", "s.db", "--count", "0"], &["--db", "s.db", "--count", "2501"], &["--db", "s.db", "-x"]] {
+            assert!(parse_seed_args(&args(bad)).is_err(), "{bad:?}");
         }
     }
 

@@ -44,6 +44,8 @@ cargo run                                        # interactive menu over 2500 sy
 cargo run --release -- inspect user0003 --day 7  # simulate 7 days (about a minute), show one account, then prompt for a live login
 cargo run --release -- tune                      # recommends Argon2id parameters for this machine; reads and changes nothing
 cargo run --release -- export --db john_demo/accounts.db --count 50   # NEW SQLite file, real logins, hash slices
+cargo run -- seed --db demo.db --count 100      # NEW owner-only SQLite file: 100 synthetic md5 accounts, no logins
+cargo run --release -- serve --db demo.db        # HTTP login server on 127.0.0.1:8080 (POST /login); Ctrl-C stops it
 cargo run -- help                                # every command and option
 ```
 
@@ -51,6 +53,7 @@ cargo run -- help                                # every command and option
 - **Speed:** use `--release` for `inspect --day N`; a debug build simulates at OWASP cost very slowly (more than 10 minutes for 7 days here).
 - **`export`:** refuses an existing database file. Without `--count` it exports all 2500 accounts, which took 64.7 s in the measured run.
 - **The offline-attack measurement:** reproduce it with [docs/evidence/commands.txt](docs/evidence/commands.txt).
+- **`serve`:** needs an existing database (from `seed`) and never creates, imports or migrates accounts itself; only a correct login migrates one. Opening a schema v1 or v2 file upgrades it to v3 (the same as every other command that opens a database), and the startup banner shows the schema version. The server is still being built (Phase 2); its added dependencies are listed in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).
 
 ## What is tested, and where
 
