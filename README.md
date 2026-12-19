@@ -2,7 +2,7 @@
 
 A Rust engine that moves a legacy table of unsalted MD5 password hashes to Argon2id on each user's next correct login, without forcing password resets. It includes an HTTP login server and a read-only status page.
 
-<!-- TODO: Origins/attribution: waiting for the repo owner -->
+*Started as a university group class project. I wrote part of the original code, then extended it on my own into this version: a SQLite store, an HTTP login server, a status dashboard, a threat model and a test suite. Built with AI assistance (Claude Code).*
 
 ## Why it matters
 
