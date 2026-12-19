@@ -74,7 +74,7 @@ scripts/demo-traffic.sh http://127.0.0.1:8080 40 # in a second terminal: 40 logi
 
 Then open `http://127.0.0.1:8080/admin/` and paste the token.
 
-<!-- TODO: screenshot of status page -->
+<!-- ![The status page after a demo run: 200 seeded accounts, 28 logged in](docs/status-page.png)  *Rendered from a real run: 200 seeded accounts, 40 demo logins, 28 migrated.*  **In GitHub Codespaces:** the default private port forwarding redirects the page's API call to a GitHub sign-in page, so the page shows "Server unavailable". Set port 8080 to Public for the demo (and back to Private afterwards), or read the same data with `curl -H "Authorization: Bearer $PME_ADMIN_TOKEN" http://127.0.0.1:8080/admin/status`. of status page -->
 
 - **Data:** the synthetic accounts and their plaintext passwords are in `user_table.csv` and `sim_credentials.csv` (simulation only).
 - **Speed:** use `--release` for `inspect --day N` and `serve`; a debug build runs Argon2 at OWASP cost very slowly.
